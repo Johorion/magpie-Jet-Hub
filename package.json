@@ -1,0 +1,57 @@
+{
+  "name": "@johorion/magpie-jet-hub",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "deepseek-harness-codearts 这个插件本体没有重写，而是原样跑在 magpie 里：内嵌 cordis 容器加载本体（24 家 provider 的路由中枢），由它自己开一个只监听回环的 OpenAI 兼容网关，magpie 只负责转发。账号池、静默续期、按积分选号都沿用本体，凭据直接读 DSH 的 .credentials.yaml，不需要 DSH 进程在场。",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "src",
+    "vendor",
+    "page",
+    "console",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "magpie",
+    "deepseek-harness",
+    "dsh",
+    "providers-hub",
+    "plugin"
+  ],
+  "dependencies": {
+    "@deepseek-ai/cordis": "^4.0.5",
+    "@deepseek-ai/cosmokit": "^1.8.5",
+    "@deepseek-ai/dsh-commands": "^0.2.1-rc.2",
+    "@deepseek-ai/dsh-credentials": "^0.2.1-rc.2",
+    "@deepseek-ai/dsh-llm": "^0.2.1-rc.2",
+    "@deepseek-ai/schemastery": "^3.18.4"
+  },
+  "license": "MIT",
+  "magpie": {
+    "maxConcurrency": 8,
+    "page": {
+      "title": "Jet Hub",
+      "titles": {
+        "zh": "Jet Hub（本体直装）"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg"
+    },
+    "permissions": [
+      "providers:list",
+      "usage:summary"
+    ]
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Johorion/magpie-Jet-Hub.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
