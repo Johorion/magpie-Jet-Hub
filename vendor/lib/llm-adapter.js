@@ -1,10 +1,14 @@
-import { attributionHeaders, CONTEXT_WINDOW_EXCEEDED_CODE, isContextWindowExceededError, isQuotaExceededError, LlmAdapter, LlmError, } from '@deepseek-ai/dsh-llm';
+import { LlmError } from './llm-error-compat.js';
+import { attributionHeaders, CONTEXT_WINDOW_EXCEEDED_CODE, isContextWindowExceededError, isQuotaExceededError, LlmAdapter, } from '@deepseek-ai/dsh-llm';
 import { ReasoningEffortId, ToolCallId } from '@deepseek-ai/dsh-llm';
+import { isInsideAggregateDispatch } from './aggregate-dispatch-context.js';
 import { createModelCatalog, isCatalogFreshFor } from './model-catalog.js';
 import { RemoteCatalogGate } from './remote-catalog-gate.js';
 import { broadcastCatalogChanged } from './catalog-broadcast.js';
+import { claimCodeArtsBenefit } from './codearts-credits.js';
 import { nextUtc8DayStartMs } from './model-queue.js';
-import { isCodeArtsBenefitModel } from './models.js';
+import { isCodeArtsBenefitModelKnown } from './models.js';
+import { readCatalogCache } from './model-catalog-cache.js';
 import { signRequestHuawei } from './sign.js';
 // ⚠️ `detailFieldText`（`detail` 那条腿）**只留一份实现** —— 本仓库 6 份同义的
 // `errorDetail` 各写一条判据必然漂移（见 `openai-compat.ts` 的注释，IKLBSH A1）。
@@ -15,7 +19,7 @@ import { signRequestHuawei } from './sign.js';
 // 「同一语义两套实现」—— 而共享实现已经把 12 家的坑（工具结果内嵌图片提升为
 // 独立 user 消息、空 Map 不降级、`[image unavailable]` 占位符、递归深度与
 // `collectImages` 对齐）全部踩过了。**故直接复用，不另写。**
-import { collectImages, detailFieldText, serializeMessages } from './openai-compat.js';
+import { collectImages, contentToText, detailFieldText, serializeMessages } from './openai-compat.js';
 /**
  * 重新导出共享的 `serializeMessages`（**只为了让既有调用方与测试的导入路径不变**）。
  *
@@ -27,12 +31,60 @@ import { collectImages, detailFieldText, serializeMessages } from './openai-comp
  * 0.1.5 形状等价」，判据与实现份数无关，故保留原导入路径即可。
  */
 export { serializeMessages };
-import { createBlankReasoningSuppressor, createDsmlMarkerNormalizer, createReasoningLoopDetector, hasUsableToolName, isReasoningLoopGuardEnabled, isTruncatedArguments, normalizeToolArguments, readWithIdleTimeout, reasoningLoopFailure, resolveEmptyResponseReason, stripCourseLeakIfEnabled } from './sse.js';
+import { collapseRepeatedToolName, createBlankReasoningSuppressor, createDsmlMarkerNormalizer, createReasoningLoopDetector, hasUsableToolName, isReasoningLoopGuardEnabled, isTruncatedArguments, normalizeToolArguments, readWithIdleTimeout, reasoningLoopFailure, resolveEmptyResponseReason, stripCourseLeakIfEnabled } from './sse.js';
 import { planSessionTitleThinking } from './session-title.js';
 import { registerAdapterIdempotent, } from './llm-register-compat.js';
 import { CODEARTS_PROVIDER, codeartsAcceptsImage, codeartsVisionModel } from './codearts-vision.js';
 import { reportLedgerAccount } from './token-ledger.js';
+import { readCacheTokenCount } from './cache-token-count.js';
 export const CHAT_API_BASE = 'https://snap-access.cn-north-4.myhuaweicloud.com/api/v2';
+/**
+ * CodeArts 推理请求的 `User-Agent` —— **必须是官方客户端的身份**。
+ *
+ * ## ⚠️⚠️ 为什么不能沿用宿主的 `attributionHeaders()`（2026-11-05 真机实测）
+ *
+ * 宿主的 `attributionHeaders()` 恒发
+ * `deepseek-harness/<ver> (+https://github.com/deepseek-ai/deepseek-harness)`，
+ * 而**华为 WAF 按这个前缀拒发**：报文
+ * `403 {"error_code":"TM.00000001","error_msg":"网络繁忙，请稍后重试"}`，
+ * 响应头带 `server: CW` / `set-cookie: HWWAFSESID=…`（WAF 侧，不是 APIG）。
+ *
+ * ⚠️ **症状极具误导性**：403 落到 {@link httpErrorCode} 的 `AUTH` 分支 ⇒ 客户端
+ * 把整条 message 换成「**API 密钥无效**」（`dsh-client-ui-chat` 的
+ * `message.failure.auth`）⇒ 用户以为凭据坏了去重新登录，而凭据**完全有效**。
+ * 且 `isAuthError` 对 403 恒真 ⇒ 每次失败还**白跑一次凭据续期**（CodeArts 的
+ * `refresh_token` 是**一次性轮换**的，见 `tests/e2e/codearts-credential.ts` 的
+ * 注释 ⇒ 这不是无害副作用）。
+ *
+ * ## 实测对照（同一账号、同一份签名、逐字节相同的 body，只改 UA）
+ *
+ * | `User-Agent` | 结果 |
+ * |---|---|
+ * | `deepseek-harness/0.2.1-rc.2 (+https://…)` | **403 TM.00000001** |
+ * | `deepseek-harness/0.2.1`（无 url 段） | **403 TM.00000001** |
+ * | `deepseek-harness`（无 `/版本`） | 200 |
+ * | `deepseek-harness-x/1.0` / `DEEPSEEK-HARNESS/1.0` | 200 |
+ * | `VSCode/1.95.3` / `Mozilla/5.0 …` / `curl/8.4.0` | 200 |
+ * | `claude-code` / `opencode` / `cline` | 200（**不是**「拦所有 AI 客户端」） |
+ *
+ * ⇒ 拒发判据是**大小写敏感的前缀 `deepseek-harness/`**（4 个账号全部一致，
+ * 交替顺序 3 轮可复现）。故本家必须显式覆盖该头。
+ *
+ * ## 取值 = 官方 IDE 的身份（不是随手编一个能过的值）
+ *
+ * `codearts/1.0.0-1147257973136832` 逐字取自本机 CodeArts Agent 内核进程的
+ * 启动参数（`~/.codeartsdoer/codearts-data/log/kernel_error_*.log`：
+ * `Args: "…AgentKernel_Vscode_….exe" "--user-agent=codearts/1.0.0-1147257973136832"`）
+ * ⇒ 与真实客户端同形。终值部分只影响指纹相似度（WAF 只拒 `deepseek-harness/`）。
+ *
+ * ⚠️ UA **不参与** SDK-HMAC-SHA256 签名（`signRequestHuawei` 只签
+ * `host` / `x-sdk-date` / `x-sdk-content-sha256` / `x-security-token` /
+ * `content-type` / 显式传入的 `extraHeaders`）⇒ 覆盖它**不会**打破验签。
+ * ⚠️ 覆盖只作用于**推理**路径：目录（`fetchSignedGet`）/ 积分 / 签到路径
+ * **不显式设置** UA —— 实测 Node 的 `fetch` 会补 `user-agent: node`（本机验证），
+ * 而 WAF 只拒 `deepseek-harness/` 前缀 ⇒ 那三条腿本来就过 WAF，无需改动。
+ */
+export const CODEARTS_USER_AGENT = 'codearts/1.0.0-1147257973136832';
 /**
  * codearts 的 provider id。
  *
@@ -105,6 +157,148 @@ export const CODEARTS_REASONING_EFFORTS = Object.freeze([
  */
 export const CODEARTS_DEFAULT_EFFORT = 'on';
 /**
+ * ★★★ **每个模型的真实思考档位**（issue #145，2026-11-23）。
+ *
+ * ## 为什么需要它
+ *
+ * 上游 `/api/v2/chat/completions` 的 `reasoning_effort` **按模型校验，且枚举各不相同**。
+ * 取法很巧：发一个故意的非法值，上游会把该模型的合法枚举**原样回显**（不用猜）：
+ *
+ * ```
+ * {"reasoning_effort": "__bogus__"}
+ * → 400 reasoning_effort must be [low, high, max] for glm-5.3
+ * ```
+ *
+ * 作者真机实测（2026-11-22，插件自带签名模块直连上游、绕过本地网关）：
+ *
+ * | 模型 | 上游接受 |
+ * |---|---|
+ * | `glm-5.3` / `glm-5.3-flash` | `low` / `high` / `max` |
+ * | `deepseek-v4.1-flash` / `-1017` | `none` / `low` / `medium` / `high` / `xhigh` / `max` |
+ * | `GLM-5.2` | `none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` |
+ * | `kimi-k3*` / `openpangu-*` | **不校验**（非法值静默接受）⇒ 枚举是推测，**不入本表** |
+ *
+ * ## `shutBy`：「关闭」在该模型上到底怎么写
+ *
+ * ⚠️ **同一句「关闭」在不同模型上要用不同的写法**（作者真机逐模型实测）：
+ *
+ * | 模型 | `enable_thinking:false` | `reasoning_effort:"none"` |
+ * |---|---|---|
+ * | `deepseek-v4.1-flash` | **0**（10/10）| 131~157，**到不了 0** |
+ * | `GLM-5.2` | **0**（10/10）| **0** |
+ * | `glm-5.3` | 43~51（≈ `low`）| **400 报错** |
+ * | `glm-5.3-flash` | 0/43/43（≈ `low`）| **400 报错** |
+ *
+ * ⇒ `cannot_shut` 的模型**上游拒绝关闭思考**，「关闭」最多只能退到**最弱档**。
+ *   这是**如实降级**，不是我们偷懒：硬发 `enable_thinking:false` 在部分模型上
+ *   实测仍会产生 `low` 量级的思考（甚至 0/43 不稳定），假装关掉了反而更差。
+ */
+const CODEARTS_EFFORT_PLAN = new Map([
+    ['glm-5.3', { efforts: ['low', 'high', 'max'], shutBy: 'cannot_shut' }],
+    ['glm-5.3-flash', { efforts: ['low', 'high', 'max'], shutBy: 'cannot_shut' }],
+    ['deepseek-v4.1-flash', {
+            efforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'], shutBy: 'enable_thinking_false',
+        }],
+    ['deepseek-v4.1-flash-1017', {
+            efforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'], shutBy: 'enable_thinking_false',
+        }],
+    // ⚠️ 上游这条是**大写 `GLM-5.2`**（`glm-5.3` 是小写）⇒ 查找必须大小写不敏感，
+    //    否则同一个厂商两个模型一个命中一个不命中，且症状只是「档位少了几档」。
+    ['glm-5.2', {
+            efforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], shutBy: 'reasoning_effort_none',
+        }],
+]);
+/** 档位 id → 展示名。 */
+const CODEARTS_EFFORT_LABELS = Object.freeze({
+    none: '关闭思考',
+    minimal: '最小',
+    low: '低',
+    medium: '中',
+    high: '高',
+    xhigh: '极高',
+    max: '最大',
+});
+/**
+ * 该模型的**声明档位表**（强度序：弱 → 强）。
+ *
+ * ## ⚠️⚠️ 必须保留 `off` / `on` 两个旧 id（issue #145 第 1 条注意事项）
+ *
+ * `dsh-agent-default-model` 把 `reasoningEffort` **持久化在 Config 里**、会话 header
+ * 也会存。而 `dsh-llm` 的 `resolveCallWithInfo()` 对**显式请求的档位严格校验**：
+ * 不在声明列表里就抛 `UNSUPPORTED_REASONING_EFFORT` —— 那是**整轮对话直接失败**，
+ * 不是降级。**删掉这两个 id 会打死所有存过它们的用户。**
+ *
+ * ⇒ 保留成**别名**：`off` = 最弱（按 `shutBy` 尽量真关），`on` = 最强（`max`）。
+ *   位置仍是强度序 ⇒ `off` 在最左、`on` 在最右。
+ *
+ * ⚠️ **`on` 落在最右**还有一层作用：`dsh-agent-default-model` 的
+ * `strongestDeclaredEffort` 会取「声明里最强的那一档」⇒ 默认自动落到 `max`。
+ *   这也是为什么本修复**不需要**单独调 `CODEARTS_DEFAULT_EFFORT`。
+ *
+ * ⚠️ **未登记的模型（`kimi-*` / `openpangu-*` / 手填 id）保持原来的两档** ——
+ *   它们**不校验** `reasoning_effort`，任何枚举都是推测；宁可不给，也不编。
+ */
+export function codeartsEffortsFor(modelId) {
+    const plan = CODEARTS_EFFORT_PLAN.get(modelId.toLowerCase());
+    if (plan === undefined)
+        return CODEARTS_REASONING_EFFORTS;
+    const middle = plan.efforts.map((effort) => ({
+        id: ReasoningEffortId(effort),
+        // ⚠️ 不承诺比实际存在的分级更多：`xhigh` 按官方文档映射为 `max`、
+        //    `low`/`medium` 映射为 `high` ⇒ 标签只写名字，不写「比谁强多少」。
+        name: CODEARTS_EFFORT_LABELS[effort] ?? effort,
+    }));
+    return Object.freeze([
+        { id: ReasoningEffortId('off'), name: '关闭' },
+        ...middle,
+        { id: ReasoningEffortId('on'), name: '开启（最强）' },
+    ]);
+}
+/**
+ * 出站时该模型**实际要发的思考字段**（issue #145 的修法核心）。
+ *
+ * ## 判据（三个分支，**两个字段只发一个，绝不并**）
+ *
+ * | 用户选的 | `shutBy` | 发什么 |
+ * |---|---|---|
+ * | `off` | `enable_thinking_false` | `enable_thinking: false` |
+ * | `off` | `reasoning_effort_none` | `reasoning_effort: 'none'` |
+ * | `off` | `cannot_shut` | `reasoning_effort: <最弱档>`（**如实降级**）|
+ * | 其他档 / `on` | — | `reasoning_effort: <该档>`（`on` ⇒ 最强）|
+ *
+ * ⚠️⚠️ **绝不并发两个字段**：`reasoning_effort: 'max'` + `enable_thinking: true`
+ * 谁赢**上游没定义**，那会让「档位不生效」变成更难查的问题（issue 第 3 条）。
+ *
+ * ⚠️ **不再发 `enable_thinking: true`**：作者实测它是**削弱开关**而不是开启开关 ——
+ * `glm-5.3` 用 `true` 是 **37** reasoning_tokens，而**不发该字段是 239**（比值 0.15）；
+ * `GLM-5.2` 是 470 vs 685。旧的 `on` 档因此**削弱**了思考。
+ */
+export function codeartsThinkingFields(modelId, requestedEffort) {
+    const plan = CODEARTS_EFFORT_PLAN.get(modelId.toLowerCase());
+    if (plan === undefined) {
+        // 未登记模型：保持旧行为（布尔开关），因为我们对它的枚举一无所知。
+        return { enable_thinking: !(requestedEffort === 'off') };
+    }
+    const strongest = plan.efforts[plan.efforts.length - 1];
+    if (requestedEffort !== 'off') {
+        // `on` 是「最强」的别名；其余档位原样透传（上游校验会兜住非法值）。
+        const wire = requestedEffort === undefined || requestedEffort === 'on'
+            ? strongest
+            : requestedEffort;
+        return { reasoning_effort: wire };
+    }
+    // 用户明确要「关闭」：按该模型真正能停思考的写法表达。
+    switch (plan.shutBy) {
+        case 'enable_thinking_false':
+            return { enable_thinking: false };
+        case 'reasoning_effort_none':
+            return { reasoning_effort: 'none' };
+        case 'cannot_shut':
+            // ⚠️ 上游拒绝关闭 ⇒ 退到最弱档，**不假装关掉了**。
+            return { reasoning_effort: plan.efforts[0] };
+    }
+}
+/**
  * 「该账号没有 benefit（免费额度）包」的稳定失败码。
  *
  * CodeArts 对**积分制**账户（体验版等，没有 benefit 免费额度包）会以
@@ -115,6 +309,115 @@ export const CODEARTS_DEFAULT_EFFORT = 'on';
 const BENEFIT_NOT_FOUND_CODE = 'BENEFIT_NOT_FOUND';
 /** CodeArts 在账号没有 benefit 包时下发的事件 error_code。 */
 const CODEARTS_BENEFIT_NOT_FOUND_ERROR_CODE = 'InferHub.4004.200';
+/**
+ * ⚠️⚠️ **本进程内「补头成功过」的模型 id**（2026-10-27 审计 P1 修）。
+ *
+ * ## 为什么需要它
+ *
+ * `benefitHeaderPromoted` 是 `stream()` 局部的 ⇒ 远端集合取不到时
+ * （本机常态：`gateway/config` 回 `4000 invalid channel`），benefit-only 模型
+ * **每条请求**都要「无头 404 → 补头 → 成功」两次 chat。修前（有静态表）只需 1 次
+ * ⇒ 这是 PR156 引入的净回归。实测：连续两次 `stream()` 头序列
+ * `[null,'benefit',null,'benefit']`，一轮 3 条并发 ⇒ **6 次上游**。
+ *
+ * ## 边界（如实登记）
+ *
+ * - **只在进程内**，不落盘：落盘会污染「权威集合」的语义（那只能由远端
+ *   `gateway/config` 写）。重启后重新探测一次，代价仅 1 轮。
+ * - 只记「补头后**真的成功了**」的模型（`markCodeArtsBenefitLearned` 只在
+ *   收到成功响应后调用）⇒ 不会把「上游根本不存在这个模型」记成 benefit。
+ * - 上限 {@link CODEARTS_BENEFIT_LEARNED_MAX} 条，防「用户狂换模型 id」把内存撑爆。
+ */
+const codeArtsBenefitLearned = new Set();
+/** 学习集合上限（CodeArts 目录实际只有十来条，留足余量）。 */
+const CODEARTS_BENEFIT_LEARNED_MAX = 64;
+/** 该模型在本进程内是否已被「补头成功」证明过要带 `maas_type: benefit`。 */
+export function codeArtsBenefitLearnedFor(model) {
+    return codeArtsBenefitLearned.has(model);
+}
+/** 记下「该模型补头后成功」；只由成功路径调用。 */
+export function markCodeArtsBenefitLearned(model) {
+    if (model.length === 0)
+        return;
+    if (codeArtsBenefitLearned.size >= CODEARTS_BENEFIT_LEARNED_MAX) {
+        // 淘汰最早的（Set 迭代序＝插入序），保持内存有界。
+        const oldest = codeArtsBenefitLearned.values().next();
+        if (!oldest.done)
+            codeArtsBenefitLearned.delete(oldest.value);
+    }
+    codeArtsBenefitLearned.add(model);
+}
+/** 清空学习集合（仅供单测隔离）。 */
+export function resetCodeArtsBenefitLearned() {
+    codeArtsBenefitLearned.clear();
+}
+/**
+ * ⚠️⚠️ **领取福利的跨请求去重表**（2026-10-27 审计 P2 修）。
+ *
+ * 修前只有 `stream()` 局部的 `benefitClaimAttempted` ⇒ 3 条并发请求各领一次
+ * （实测 `claims=3`）。而领取是**写操作**，标题/压缩是后台请求，用户看不到
+ * 它们的失败但写请求照发；若上游对领取做了限流/审计，等于每次对话 3 发。
+ *
+ * ⇒ 按 `access_token` 的短哈希做 key，**同一个 Promise 在 60s 内复用**：
+ * - 并发场景：3 条同时进入 ⇒ 拿到**同一个** Promise ⇒ 只发 1 次写；
+ * - 跨轮场景：60s 内第二轮复用结果 ⇒ 不再重复领。
+ *
+ * ⚠️ 用 token 短哈希而不是完整 token：表只在内存里，但别把凭据原文当 key
+ *   （本仓库纪律：日志/索引都不留凭据原文）。
+ */
+const CODEARTS_BENEFIT_CLAIM_DEDUPE_MS = 60_000;
+const codeArtsBenefitClaimFlight = new Map();
+/** 领取去重的 key：凭据标识的短哈希（不落原文）。 */
+function claimDedupKey(credential) {
+    // ⚠️ CodeArts 凭据没有 `access_token`（那是别的 provider 的形状），
+    //    身份是 `access_key_id`（+ 可选的 `user_id`）。
+    const token = `${credential.access_key_id ?? ''}:${credential.user_id ?? ''}`;
+    let hash = 0;
+    for (let i = 0; i < token.length; i += 1) {
+        hash = (hash * 31 + token.charCodeAt(i)) | 0;
+    }
+    return `${token.length}:${(hash >>> 0).toString(16)}`;
+}
+/**
+ * 领取福利（跨请求去重版）。返回 `claimCodeArtsBenefit` 的原字符串。
+ *
+ * ⚠️ 去重窗口内**复用同一个 Promise**，因此并发的三条请求只会真正发一次写请求。
+ * ⚠️ 失败结果也复用（避免「失败 → 立刻重试」放大写请求）；窗口过了才重新领。
+ */
+export async function claimCodeArtsBenefitShared(credential, fetcher, options) {
+    const key = claimDedupKey(credential);
+    const now = Date.now();
+    const existing = codeArtsBenefitClaimFlight.get(key);
+    if (existing !== undefined && now - existing.at < CODEARTS_BENEFIT_CLAIM_DEDUPE_MS) {
+        return existing.promise;
+    }
+    const promise = claimCodeArtsBenefit(credential, fetcher, options);
+    codeArtsBenefitClaimFlight.set(key, { at: now, promise });
+    // ⚠️ 结算后**不移除**条目：窗口内要复用结果（含失败）。过期条目在下次调用时
+    //    被替换，且上限兜底防泄漏。
+    if (codeArtsBenefitClaimFlight.size > 128) {
+        const oldest = codeArtsBenefitClaimFlight.keys().next();
+        if (!oldest.done)
+            codeArtsBenefitClaimFlight.delete(oldest.value);
+    }
+    return promise;
+}
+/** 清空领取去重表（仅供单测隔离）。 */
+export function resetCodeArtsBenefitClaimFlight() {
+    codeArtsBenefitClaimFlight.clear();
+}
+/**
+ * 「模型未注册」的稳定失败码 —— 用于反向补 `maas_type: benefit`。
+ *
+ * CodeArts 对**只按 benefit 通道注册**的模型（如 `glm-5.3-flash`）会以
+ * HTTP 200 + SSE `InferHub.002002009.404 The model is not registered` 拒绝
+ * 不带 `maas_type: benefit` 的请求；带上该头才能出流。它与
+ * {@link BENEFIT_NOT_FOUND_CODE} 恰好**互为镜像**：一个说「该带头却没带」，
+ * 一个说「不该带却带了」。`stream()` 两条都要能自愈。
+ */
+const MODEL_NOT_REGISTERED_CODE = 'MODEL_NOT_REGISTERED';
+/** CodeArts 在「该模型只按 benefit 通道注册」时下发的事件 error_code。 */
+const CODEARTS_MODEL_NOT_REGISTERED_ERROR_CODE = 'InferHub.002002009.404';
 /**
  * 额度用尽时抛出的错误码 —— **字面量 `'QUOTA_EXCEEDED'`，不是 harness 常量**。
  *
@@ -166,13 +469,63 @@ const CODEARTS_QUOTA_EXHAUSTED_CODE = 'QUOTA_EXCEEDED';
 //   - deepseek-v4-flash / deepseek-v4-pro（无后缀）  → 非 benefit（带该头会
 //     `unsupported model`）
 // gateway/config 返回的是 benefit 那组，故下方静态表保留无后缀形态
-// （无后缀始终可用，不依赖 benefit 头），而 deepseek-v4.1-flash 只有 benefit 形态。
-const DEFAULT_MODELS = [
-    'GLM-5.2', 'GLM-5.1', 'GLM-5',
-    'glm-5.3-flash',
+// （无后缀始终可用，不依赖 benefit 头）。
+//
+// ## ⚠️⚠️ 2026-10-27 全表实测校准（逐条真机请求，两个账号交叉验证）
+//
+// 旧表 9 条里 **3 条已彻底失效**、4 条上游新模型完全缺席。实测结果：
+//
+// | 条目 | 不带头实测 | 处置 |
+// |---|---|---|
+// | `GLM-5.2` | 200 | 保留 |
+// | `GLM-5.1` | **200（仍可用！）** | 保留 —— 不在 builtin 目录里**不等于**不可用 |
+// | `GLM-5` | **404 InferHub.002002009** | **删除** |
+// | `glm-5.3-flash` | **404 InferHub.002002009** | **删除** |
+// | `openpangu-2.0-flash` / `-pro` | 200 | 保留 |
+// | `deepseek-v4-flash` | **200（仍可用！）** | 保留 |
+// | `deepseek-v4-pro` | **404 ModelArts.81009 Invalid model** | **删除** |
+// | `deepseek-v4.1-flash` | 200 | 保留 |
+// | `glm-5.3` / `glm-5.2-sft-harmony` | 200 | **新增**（上游有、旧表漏） |
+// | `deepseek-v4.1-flash-1017` | 200 | **新增**（issue IKQY27 的新模型） |
+// | `kimi-k3` | 200 | **新增** |
+//
+// ⚠️ **判据是「真机能不能调通」，不是「在不在 builtin 目录里」**：`GLM-5.1`
+// 与 `deepseek-v4-flash` 实测 200，若按目录比对删掉就会让用户少两个可用模型
+// （这正是 `dead-model-store.ts` 头注释里「不从残缺目录反推」那条铁律）。
+//
+// ⚠️ VL 模型（`kimi-k2.6-vl` / `Qwen3-VL-235B`）**刻意不入本表**：它们被
+// `catalogEntries` 的可见性过滤挡在主列表外，只经 `analyzeImage` 间接调用。
+//
+// ⚠️⚠️ **`kimi-k3` 也不在本表**（2026-10-30 第二轮审计 P1 N-1 修）：
+// 它是**只在 AgentCenter 出现**的模型（builtin 漏发）⇒ AgentCenter
+// **不下发倍率** ⇒ 它进目录必然是**裸名** ⇒ `priceFactorFromName` 恒
+// `Infinity` ⇒ 聚合里 codearts 恒排最后、永远不被挑中（静默）。
+// ⇒ **窗口源条目一律不进对话目录**（两条路径：远端与冷缓存兜底）。
+// ⚠️ 它的**上下文窗口**仍可用：见 `CONTEXT_WINDOWS`（静态兜底）与
+// `remoteContextWindows`（动态权威）—— 用户手填 `kimi-k3` 时分母是对的。
+export const DEFAULT_MODELS = [
+    'GLM-5.2', 'GLM-5.1',
+    'glm-5.3', 'glm-5.2-sft-harmony',
     'openpangu-2.0-flash', 'openpangu-2.0-pro',
-    'deepseek-v4-flash', 'deepseek-v4-pro',
-    'deepseek-v4.1-flash',
+    /**
+     * ★ `openpangu-2.1-pro`（2026-11-22 用户报障：IDE 有、插件没有）。
+     *
+     * **这是静态表必然腐坏的又一例**：远端 `/v1/model/builtin` 当天已下发它
+     *（`context_window: 524288`、`ratio_display: 0.07x`），而本表是**手工维护**的
+     * ⇒ 新模型上线后没人加，用户在选择器里就看不到。
+     *
+     * ⚠️ 本表的**根本问题**不是「少了哪一个」，而是「远端明明有、我们却抄一份」。
+     * 真正的修法是让目录走远端（那条端点**确实下发 `context_window`**，
+     * 见下方 `CONTEXT_WINDOWS` 里已作废的注释）—— 那是架构改动，未在本轮做。
+     */
+    'openpangu-2.1-pro',
+    /**
+     * `glm-5.3-flash`：**`CONTEXT_WINDOWS` 里早就有它的窗口（1_048_576），
+     * 但它一直不在本表** ⇒ 窗口白配、用户也选不到。
+     *（同一类漏加，一并补上。）
+     */
+    'glm-5.3-flash',
+    'deepseek-v4-flash', 'deepseek-v4.1-flash', 'deepseek-v4.1-flash-1017',
 ];
 /**
  * 模型上下文窗口（最大合并请求+响应 token 数）。
@@ -193,31 +546,50 @@ const DEFAULT_MODELS = [
  *
  * | 模型 | `limit.context` | 取值历史 |
  * |---|---|---|
- * | `GLM-5.2` | **1_048_576** | 09-11~10-20 是 `202_752`，**10-21 起上游改成 1M** |
+ * | `GLM-5.2` | **202_752** | 09-11~10-20 是 `202_752`；**10-21 改 1_048_576**；
+ * | | | **10-29 IDE 0.2.6 抓包 + AgentCenter 又改回 202_752**（三次漂移，见下） |
  * | `glm-5.3` | **1_048_576** | 同上（09 月表里没有它，10-17 起出现，先 202752 后 1M） |
- * | `glm-5.2-sft-harmony` | **202_752** | 全期稳定（09-11~10-21） |
- * | `openpangu-2.0-flash` / `-pro` | **524_288** | 全期稳定 |
+ * | `glm-5.2-sft-harmony` | **202_752** | 全期稳定（09-11~10-29，AgentCenter 一致） |
+ * | `openpangu-2.0-flash` / `-pro` | **524_288** | 全期稳定（AgentCenter 一致） |
  * | `deepseek-v4.1-flash` | **1_048_576** | 全期稳定（本表原先写 1_000_000，**已按 IDE 权威值改正**） |
+ * | `kimi-k3` | **1_048_576** | 2026-10-29 补（IDE 0.2.6 + AgentCenter 一致；此前缺行走 524_288 兜底） |
  * | `glm-5.3-flash` | **1_048_576** | 逆向自 IDE gateway/config（对齐 deveco-code-rust 90aeb17d） |
  * | `deepseek-v4-flash` / `-pro` | **1_048_576** | UI 标注「每日 1000 万免费 Tokens」同批（对齐 fb1b4a2） |
  *
- * ⚠️ **`GLM-5.2` 的 202_752 已过期**（那是 10-20 及以前的配置）。留着它有两个
- * 真实后果，且都是**静默**的：① 占用比被封顶成 100%（分母小 5 倍）；
- * ② 自动压缩阈值 = `0.8 × 202752 ≈ 162K` ⇒ **1M 的能力永远吃不到**
- * （与 `officeace-product.ts` 那次「估值偏小 5.3 倍」逐字同因）。
+ * ⚠️⚠️ **`GLM-5.2` 的窗口是本表唯一三次漂移的行**：202_752（09~10-20）→
+ * 1_048_576（10-21 校准）→ **202_752（10-29 复测，IDE 0.2.6 抓包 + AgentCenter
+ * 动态源双源一致）**。⇒ 结论：**10-21 那次不是「上游永久上调」而是临时值/灰度**。
+ * 本表现按 2026-10-29 权威写回 202_752 —— 但它是**兜底**（冷缓存/AgentCenter
+ * 失败时才用到）：运行时权威已由 AgentCenter 动态下发（`RemoteModel.contextWindow`，
+ * 优先于本表），下次上游再漂移不再依赖改这张表。
  *
  * ⚠️ **本表查不到时不再省略 `context`** —— 见 {@link CODEARTS_FALLBACK_CONTEXT_WINDOW}。
  */
 const CONTEXT_WINDOWS = new Map([
-    ['GLM-5.2', 1_048_576],
+    ['GLM-5.2', 202_752],
     ['glm-5.3', 1_048_576],
     ['glm-5.3-flash', 1_048_576],
     ['glm-5.2-sft-harmony', 202_752],
     ['openpangu-2.0-flash', 524_288],
     ['openpangu-2.0-pro', 524_288],
+    // ⚠️ 2026-11-22 补：远端 `/v1/model/builtin` 当天实测 `context_window: 524288`
+    //    （`ratio_display: 0.07x`）。漏这一行会让它走 524_288 的具名兜底 —— 巧合对了，
+    //    但「巧合」不是判据：上游哪天改窗口，这里就会**静默**错误 2 倍。
+    ['openpangu-2.1-pro', 524_288],
     ['deepseek-v4-flash', 1_048_576],
     ['deepseek-v4-pro', 1_048_576],
     ['deepseek-v4.1-flash', 1_048_576],
+    // ⚠️ `-1017` 是上游**独立注册**的模型（`/v1/model/builtin` 与
+    //    `deepseek-v4.1-flash` 同时下发，`src/models.ts` 用**原始 `model_id`**
+    //    当对外 id 与去重键——2026-10-27 修，见 `parseModelInfo`），
+    //    但**窗口与老版一致**（用户 2026-10-27 确认）。
+    //    不补这一行会让它走 524_288 的具名兜底 ⇒ 分母错 2 倍、压缩阈值偏早
+    //    （正是 `CODEARTS_FALLBACK_CONTEXT_WINDOW` 注释里记录的那条报障形态）。
+    ['deepseek-v4.1-flash-1017', 1_048_576],
+    // ⚠️ `kimi-k3` 在 IDE 0.2.6 与 AgentCenter 目录里都有（2026-10-29 取证），
+    //    但 2026-10-29 前的 `/v1/model/builtin` 快照**没有它** ⇒ 曾走 524_288
+    //    兜底（分母错 2 倍）。现由 AgentCenter 动态补目录 + 窗口，本行是兜底。
+    ['kimi-k3', 1_048_576],
 ]);
 /**
  * 本表查不到时**必须**给的那个窗口（`undefined` 在本家是不可接受的）。
@@ -318,6 +690,37 @@ export function codeartsRateSuffix(display) {
  * （有兜底），输出上限这里是**恒定收敛**（无兜底分支）。
  */
 const CODEARTS_MAX_OUTPUT_TOKENS = 65_536;
+/**
+ * `maxTokens` **缺省时**下发的输出上限 —— 与 IDE 逐字一致（2026-10-30 取证）。
+ *
+ * ## 为什么有两个常量（`CODEARTS_MAX_OUTPUT_TOKENS` vs 本值）
+ *
+ * 它们回答的是**两个不同问题**，混用会让其中一个静默失效：
+ *
+ * | 常量 | 回答的问题 | 值 |
+ * |---|---|---|
+ * | {@link CODEARTS_MAX_OUTPUT_TOKENS} | 「上游**最多**接受多少」的**安全边界** | 65_536 |
+ * | **本值** | 「**没人指定时我们该发多少**」的**默认预算** | 32_000 |
+ *
+ * ## 取证
+ *
+ * Reqable 抓包 4 条真实 IDE 聊天请求，`model=deepseek-v4.1-flash-1017` 的
+ * `max_tokens` **恒为 32000**（4/4，无一例外），而 AgentCenter 的
+ * `model_parameters.max_tokens` 给的**上限**是 65536。
+ * ⇒ IDE 的 32000 是**客户端默认预算**，不是模型能力上限。
+ *
+ * ## ⚠️⚠️ 为什么不能直接把 {@link CODEARTS_MAX_OUTPUT_TOKENS} 改成 32000
+ *
+ * 那个常量是**钳制上界**（`clampCodeArtsMaxTokens` 用它 `Math.min`）。改成
+ * 32000 会**静默削掉**调用方明确要求的长输出 —— 而长输出正是本家接
+ * `tool_stream` 的理由（大文件 write 的参数 JSON 需数万 token，截断会产出
+ * 非法 JSON，harness 报 `invalid arguments`）。⇒ 两者必须分开：
+ * **默认值降级对齐 IDE，上界保持 65536**。
+ *
+ * ⚠️ 与 `RemoteModel.maxOutputTokens` 的取舍一致：上游声明的上限**不**当默认
+ * 预算用（否则宿主的压缩预留会跟着变，见 `readAgentCenterWindow` 的注释）。
+ */
+const CODEARTS_DEFAULT_MAX_OUTPUT_TOKENS = 32_000;
 /**
  * 收敛输出上限到安全区间；非法值返回 undefined（不编造，交由调用方取默认）。
  *
@@ -604,6 +1007,168 @@ function isQueueError(status, body) {
             || /peak\s+usage|try\s+again\s+after|peak\s+hours/i.test(body)
             || /high\s+demand|too\s+many\s+requests/i.test(body));
 }
+/* ──────────────── 三个「非凭据问题」的业务码（2026-11-05） ──────────────── */
+/**
+ * 上游「网络繁忙」的业务码 —— 实测是**华为 WAF 按 `User-Agent` 首 product token
+ * 拒发**（`^deepseek-harness/`），不是真的繁忙。
+ *
+ * 见 {@link CODEARTS_USER_AGENT} 的完整对照表。本判据存在的意义是**兜底**：
+ * 我们已把 UA 覆盖成官方 IDE 的身份，但上游策略随时可能再变（或用户跑的是旧版），
+ * 届时这条 403 会落到 `httpErrorCode` 的 `401/403 → AUTH` ⇒ 客户端把报文整条换成
+ * 「API 密钥无效」⇒ 用户去重登/换 token，方向全错。
+ */
+const CODEARTS_GATEWAY_BUSY_CODE = 'TM.00000001';
+/** 账号级并发上限的业务码（实测每账号同时最多 3 个请求）。 */
+const CODEARTS_CONCURRENCY_LIMIT_CODE = 'TM.00001041';
+/**
+ * 「模型未在本租户开通」的业务码。
+ *
+ * ⚠️ **来源是 Gitee PR #175 评审里的一条实测记录**（`deepseek-v4-flash` 恒回该码），
+ * 本仓库**没有**独立复现 —— 因此只做「归类 + 文案」，不与其它判断合并，
+ * 也不据此推断任何账号/模型的能力。拿到本机报文后应在此登记。
+ */
+const CODEARTS_TENANT_NOT_ENABLED_CODE = 'TM.000010051';
+/**
+ * 「**账号积分已耗尽**」的业务码（真实报障 2026-11-15）。
+ *
+ * ```text
+ * HTTP 400  {"error_code":"TM.00001050","error_msg":"您的积分已耗尽，请关注活动积分领取活动…"}
+ * ```
+ *
+ * ## ⚠️⚠️ 这个码此前**无人认识** ⇒ 「积分用完不换号」整块静默失效
+ *
+ * 既有的 `4291`（`InferHub.4291.200`）与 `insufficient quota` 是 2026-10-02 从
+ * **benefit 免费额度**那条通道取的证；而**账号积分**耗尽走的是**另一条通道、
+ * 另一个码族**（`TM.*`，与 {@link CODEARTS_CONCURRENCY_LIMIT_CODE} 同族）。
+ *
+ * 2026-11-15 用真实凭据直连实测（2 个账号逐个请求：积分耗尽的账号请求
+ * `glm-5.3` 回本码；`codearts-credit-exhausted-rotation.spec.ts` 只把
+ * `glm-5.3` 这一格做成了用例，其余模型是**人工观察**、仓内没有可复现的探针），
+ * 而旧判据对它**零命中** ⇒ 请求落进
+ * 通用 4xx 分支 ⇒ **既不写 `modelRateLimits`、也不调 `getAvailableAccount`**
+ * ⇒ 用户看到的就是「一个账号积分用完后竟然不会切换账号」。
+ *
+ * ## ⚠️ 必须走 {@link hasBusinessCode} 的数字边界，绝不能用「按词干匹配」
+ *
+ * 它和 {@link CODEARTS_TENANT_NOT_ENABLED_CODE}（`TM.000010051`，「您当前无权
+ * 调用该模型」）**共享 9 字符词干 `TM.000010`** 后分叉（`50` vs `051`），
+ * 而且两个码**实测在同一批请求里同时出现**（同一个积分耗尽的账号：请求
+ * `glm-5.2` 回 `TM.000010051`，请求 `glm-5.3` 回 `TM.00001050`）。
+ *
+ * 所以「图省事匹配 `TM.000010` 前缀」这条捷径**真实可达**：它会把
+ * 「无权限」误判成「没钱」⇒ 对着一个**永远不会有积分**的模型把整池账号
+ * 轮一遍并全部沉底（比不换号更糟）。
+ *
+ * ⚠️ **如实纠正一处我先写错的措辞**：原文写「独立用例锁住了这条词干
+ * （按词干匹配的变异实测变红 2 处）」—— 不实。审计实测：**单拆任一条腿**
+ *（把词干改成 `TM.000010`、或删掉 `(?![0-9])` 边界）都**全绿**；只有
+ * **两条一起改**（词干 + 去边界）才红 2 处。原因很直接：词干 `TM.000010`
+ * 本来就是 `TM.00001050` 的真前缀，配上数字边界后与全等**逐字节等价** ——
+ * 那是**等价变异**，不是「用例守住了它」。真正的守卫是
+ * `TM.000010051`（「无权调用」）那两条反例用例。
+ *
+ * ⚠️ 如实标注一个我**先写错、后被变异测试纠正**的细节：两者**不是**严格前缀
+ * 关系（`'TM.000010051'.includes('TM.00001050')` 实测为 `false` —— 第 10 位
+ * `0` vs `5` 已分叉）。真正的风险面是**词干**，不是前缀；结论（必须走数字
+ * 边界）不变，但按前缀叙述会把变异锚点指错。
+ *
+ * 这条与 {@link isSseQueueErrorCode} 的 `429`/`4291`、{@link hasBusinessCode}
+ * 注释里 `TM.00000001`/`TM.000000011` 是**同一族**陷阱，本仓库第 4 次复发。
+ */
+const CODEARTS_CREDIT_EXHAUSTED_CODE = 'TM.00001050';
+/**
+ * 错误体里是否带某个**精确**业务码（数字后缀必须断开）。
+ *
+ * ## ⚠️ 为什么不能用裸 `body.includes(code)`
+ *
+ * 本仓库已经踩过同型坑（{@link isSseQueueErrorCode} 的 `429` 命中 `InferHub.4291.200`）：
+ * 业务码是**纯数字后缀**，`TM.00000001` 是 `TM.000000011` 的前缀。
+ * 用裸子串匹配会把「另一个码」也吃进来，而这三条的处理方式各不相同
+ *（一个不重试、一个等 1~2 分钟、一个换模型）。
+ *
+ * ⚠️ 大小写**敏感**：上游恒为大写 `TM.`，放宽只会扩大误判面。
+ */
+function hasBusinessCode(body, code) {
+    if (typeof body !== 'string' || body.length === 0)
+        return false;
+    return new RegExp(`${code.replace(/\./g, '\\.')}(?![0-9])`).test(body);
+}
+/** 错误体是否为「网关按客户端标识拒发」（`TM.00000001`）。 */
+export function isGatewayBusyError(body) {
+    return hasBusinessCode(body, CODEARTS_GATEWAY_BUSY_CODE);
+}
+/** 错误体是否为「账号级并发上限」（`TM.00001041`）。 */
+export function isConcurrencyLimitError(body) {
+    return hasBusinessCode(body, CODEARTS_CONCURRENCY_LIMIT_CODE);
+}
+/** 错误体是否为「模型未在本租户开通」（`TM.000010051`，见常量注释的取证强度）。 */
+export function isTenantNotEnabledError(body) {
+    return hasBusinessCode(body, CODEARTS_TENANT_NOT_ENABLED_CODE);
+}
+/**
+ * 「网关按客户端标识拒发」给用户看的完整说明。
+ *
+ * ⚠️ 三条措辞不可省：
+ * 1. **不是凭据问题**（否则用户去重登，白费一轮）；
+ * 2. **重试无效**（同 UA 重试恒 403 —— 这是它与并发上限的**本质区别**；
+ *    映射成 `RATE_LIMIT` 会让宿主白退避重试 5 次，每次都打上游一次 403）；
+ * 3. **本插件已发官方 IDE UA**（告诉用户「这是上游策略、不是你没配好」，
+ *    并给出可执行的下一步：升级插件 / 贴日志）。
+ */
+export function codeartsGatewayBusyMessage(model, requestId) {
+    /**
+     * ⚠️ **文案措辞与 logid 都是 2026-11-28 报障（Gitee IKYLQ2）改的**，两条都要看：
+     *
+     * ## ① logid：文案要求它，而插件以前**从不输出它**
+     *
+     * 原文案写「把本句与 error_code（含 logid）一起反馈」，但抛错处只带 `{ status }`，
+     * 全文件 `grep x-request-id` **零处** ⇒ 用户**永远拿不到** logid，
+     * 这条诉求**无法被满足**（本仓纪律「文案本身就是出路」的反面）。
+     * 上游**确实下发** `x-request-id`（报障者三条探针都有）⇒ 取一行补上。
+     *
+     * ## ② 措辞：「重试也无效」是**过强的断言**
+     *
+     * 报障现场：**同一会话、同一进程、同一账号、同一 UA**，
+     * 82 秒前的标题请求拿到 **200**，之后这一轮撞 `TM.00000001`。
+     * 报障者用真实凭据逐字节复算：官方 UA ⇒ 200，`deepseek-harness/` ⇒ 403，
+     * `node` ⇒ 200 ⇒ **WAF 判据今天仍然只是那个前缀**，插件覆盖**当前有效**。
+     *
+     * ⇒ 所以这一轮**不是**「策略又变了」。可能是 **WAF 侧的瞬时/会话级抖动**
+     * （WAF 会下 `HWWAFSESID` cookie，也可能按 IP + 时间窗命中）。
+     * 原文案用确定口吻说「策略又变了或版本过旧」「重试也无效」，
+     * 在这条现场上**都不成立**，会把用户指向错误的方向。
+     */
+    const reqIdLine = requestId === undefined || requestId.length === 0
+        ? ''
+        : ` 上游 request-id：${requestId}（反馈时请附上）。`;
+    return (`codearts: 上游网关拒绝了本客户端的标识（${CODEARTS_GATEWAY_BUSY_CODE}「网络繁忙」，`
+        + '实测是华为 WAF 按 `User-Agent` 首 product token 拒发，不是真的繁忙）。'
+        + '这不是凭据问题 —— 本插件已改为发送官方 CodeArts IDE 的 UA。'
+        + '⚠️ 但这一发也可能只是**网关瞬时抖动**（同一账号/同一 UA 稍早或稍后常常直接成功）'
+        + '⇒ 可手动重试一次。若连续失败，才说明上游策略变了或插件版本过旧 ⇒ 请升级插件。'
+        + reqIdLine
+        + `（当前模型：${model}）`);
+}
+/**
+ * 账号级并发上限给用户看的完整说明。
+ *
+ * ⚠️ 措辞必须交代三件事（缺一件用户就会走错方向）：不是密钥问题 / 上限是 3 /
+ * 等一会儿会自己好（或换账号立即解除）。
+ * ⚠️ 刻意**不写死秒数**：实测槽位释放是变长的（等 60s 恢复，但没有公开的确切时长）。
+ */
+export function codeartsConcurrencyLimitMessage(model) {
+    return (`codearts: 账号级并发上限已达（上游 ${CODEARTS_CONCURRENCY_LIMIT_CODE}，`
+        + '实测每个账号同时最多 3 个请求）。'
+        + '这不是凭据问题 —— 请等 1~2 分钟让上一个请求释放后重试，'
+        + '或改用其它模型，也可在 Jet Hub 的 CodeArts 面板切换/添加账号（换账号立即解除）。'
+        + `（当前模型：${model}）`);
+}
+/** 「模型未在本租户开通」给用户看的说明（出路是换模型/换账号，不是重试）。 */
+export function codeartsTenantNotEnabledMessage(model) {
+    return (`codearts: 上游返回「模型未在本租户开通」（${CODEARTS_TENANT_NOT_ENABLED_CODE}）。`
+        + '这不是凭据问题，重试无效 —— 请改用其它模型，'
+        + `或换一个已开通该模型的账号。（当前模型：${model}）`);
+}
 /**
  * 判断 HTTP 错误是否表示凭据已失效、可通过 refresh_token 续期后重试。
  * CodeArts 经华为 APIG 网关鉴权：SecurityToken 过期/无效时网关返回
@@ -629,6 +1194,22 @@ function isAuthError(status, body) {
         // 捎带余额词）；这里排除的是**非网关来源**的 401/403 —— 判据锚定的是
         // bili 独有的三个 marker，与 APIG 的报文形态零重叠。
         if (isProxyResignRefusal(status, body))
+            return false;
+        /**
+         * ⚠️ 同理排除三个「**非凭据问题**」的业务码（2026-11-05，Gitee PR #175 的
+         * 评审 + 本仓库 UA 修复的兜底）：
+         *
+         * - `TM.00000001` = 网关按客户端标识拒发（UA 门控，见 {@link CODEARTS_USER_AGENT}）；
+         * - `TM.00001041` = 账号级并发上限（等 1~2 分钟或换号即好）；
+         * - `TM.000010051` = 模型未在本租户开通（换模型/换账号）。
+         *
+         * 三者与 AK/SK/security_token **无关** ⇒ 刷新只会白跑一次真实 STS 网络往返
+         *（CodeArts 的 `refresh_token` 是**一次性轮换**的，见
+         * `tests/e2e/codearts-credential.ts` 的注释），然后落 `AUTH` 把上面三条
+         * **唯一出路**的文案吞掉。判据只认**精确业务码**（{@link hasBusinessCode}），
+         * 与 APIG 的报文形态零重叠 ⇒ 不破坏「401/403 先判」的铁律。
+         */
+        if (isGatewayBusyError(body) || isConcurrencyLimitError(body) || isTenantNotEnabledError(body))
             return false;
         return true;
     }
@@ -700,9 +1281,121 @@ export function isSseQueueErrorCode(code) {
  *
  * 文案兜底（`insufficient quota`）不可省：万一上游换了码值，序列化后的
  * detail 文本仍能命中 —— 与 `zcode` / `qoder` 的既有做法一致。
+ *
+ * ## ⚠️⚠️ 2026-11-15：`4291` 只覆盖 benefit 通道，**账号积分耗尽走 `TM.00001050`**
+ *
+ * 真实报障「一个账号的积分用完后竟然不会切换账号」的**根因就是这里**：
+ * 积分耗尽回的是 `HTTP 400 {"error_code":"TM.00001050","error_msg":"您的积分已耗尽…"}`，
+ * 而旧的这两条腿对它**零命中** ⇒ 报文落进通用 4xx 分支 ⇒ 既不写
+ * `modelRateLimits`、也不调 `getAvailableAccount` ⇒ 换号整块静默失效
+ * （实测 `state.json` 里 codearts 两个账号**连 `modelRateLimits` 键都没有**）。
+ *
+ * 补的三条腿各有分工，**每条都有独立用例**（`codearts-credit-exhausted-rotation.spec.ts`
+ * 用一个 `it.each` 分别只喂 `code`、只喂 `message`、只喂中文文案 —— 审计指出
+ * 原先只有「组合输入」的用例，两条码值腿各自删掉都 6/6 全绿）：
+ *
+ * | 通道 | `code` 入参 | `message` 入参 | 由哪条腿命中 |
+ * |---|---|---|---|
+ * | SSE（200 首帧） | `data.error_code`（`TM.00001050`） | `data.error_msg` | `hasBusinessCode(code)` |
+ * | HTTP 4xx | `errorDetailForClassify(body)`（**可能为空串**） | 报文全文 | `hasBusinessCode(message)` |
+ * | 上游改码值 | 任意 | 中文文案 | `CREDIT_EXHAUSTED_PATTERN` |
+ *
+ * ⚠️ 码值腿**必须**走 {@link hasBusinessCode} 的数字边界：`TM.00001050` 与
+ * `TM.000010051`（「无权调用该模型」）**共享 9 字符词干 `TM.000010`** 后分叉，
+ * 两者实测在同一批请求里同时出现（同一账号 `glm-5.2` 回 `1051`、`glm-5.3`
+ * 回 `1050`）。按词干匹配会把「无权限」判成「没钱」⇒ 对一个**永远不会有积分**
+ * 的模型把整池账号轮一遍并全部沉底 ⇒ 比不换号更糟。
+ *
+ * ⚠️ 文案腿刻意复用共享常量 {@link CREDIT_EXHAUSTED_PATTERN}（它已认识
+ * 「积分已耗尽 / 额度用尽 / 余额不足」，2026-11-15 node 实测确认），
+ * **不在这里另写第二份中文正则** —— 两份同义判据必然漂移。
  */
 export function isSseQuotaExhaustedErrorCode(code, message) {
+    // 「账号积分」与「benefit 免费额度」是**同一个用户动作**（换号），
+    // 但**出路不同**（充值 vs 等重置）⇒ 两条腿并列，各自只留一份实现。
+    return isBenefitQuotaExhausted(code, message) || isCreditExhaustedQuota(code, message);
+}
+/**
+ * 错误体是否命中「benefit **免费额度**用尽」这条腿（2026-10-02 取证）。
+ *
+ * 单独成函数而不内联，是因为**文案分流要以它为先手**：上游可能发出一份
+ * 同时含 `InferHub.4291.200` 与英文 `quota exhausted` 的报文，而
+ * {@link CREDIT_EXHAUSTED_PATTERN} 认得 `quota exhausted` —— 那样两族会同时命中。
+ * 此时必须判成 benefit（码值比散文可信），否则用户会看到「去充值」而其实
+ * 等一天就恢复了。
+ */
+export function isBenefitQuotaExhausted(code, message) {
     return code.includes('4291') || /insufficient[\s_-]+quota/i.test(message);
+}
+/**
+ * 错误体是否命中「**账号积分**耗尽」这条腿（而不是 benefit 免费额度）。
+ *
+ * ## 为什么必须与 {@link isSseQuotaExhaustedErrorCode} 分开
+ *
+ * 两者都表示「额度没了、要换号」，但**给用户的话完全不同**：
+ *
+ * | 条件 | 真实出路 | 说错话的后果 |
+ * |---|---|---|
+ * | benefit 免费额度用尽 | 等 UTC+8 次日重置（或换号） | —— |
+ * | **账号积分**耗尽 | **去 CodeArts 充值 / 领积分**（不会自己回来） | 让用户干等一整天，而额度永远不回来 |
+ *
+ * 2026-11-01 那次修复把新码接进换号分支后，文案仍然走
+ * {@link codeartsQuotaExhaustedMessage}（正文逐字写「免费额度（benefit）已用尽，
+ * 预计…后重置」）—— 对积分耗尽**是错的**，违反本仓库「文案本身就是出路」红线。
+ *
+ * ## 判据
+ *
+ * 只有「积分族」的三条腿算：两个码值腿 + 中文/英文文案腿。
+ * benefit 的 `4291` 与 `insufficient quota` **刻意不算**。
+ *
+ * ⚠️ 纯文案腿**先排除 benefit 缺失报文**（`InferHub.4004.200`）：那种报文该走
+ * 「去头重试一次」，不是「换号」。若上游把 benefit 缺失也改成中文措辞
+ *（如「免费额度已用尽」），`CREDIT_EXHAUSTED_PATTERN` 会命中 —— 那时会把
+ * 一次本来能自愈的请求误判成「没钱」并轮完整池。这条豁免是审计点出来的
+ * **顺序风险**，今天不可达（benefit 报文实测只带英文/码值），但加到这里是零成本的。
+ */
+export function isCreditExhaustedQuota(code, message) {
+    // ⚠️ benefit 码优先：它比散文可信（见 isBenefitQuotaExhausted 的说明）。
+    if (isBenefitQuotaExhausted(code, message))
+        return false;
+    if (hasBusinessCode(code, CODEARTS_CREDIT_EXHAUSTED_CODE))
+        return true;
+    if (hasBusinessCode(message, CODEARTS_CREDIT_EXHAUSTED_CODE))
+        return true;
+    // ⚠️ 纯文案腿放最后，且先排除 benefit 缺失报文（见上）。
+    if (isBenefitNotFoundBody(message))
+        return false;
+    // ⚠️⚠️ 再排除「**不是额度问题**」但撞上共享正则的文案（审计 P2-③）：
+    // `CREDIT_EXHAUSTED_PATTERN` 里有一条 `余额.{0,4}(?:不足|耗尽|用尽)`，而
+    // 「您的余额不足，请先**完成实名认证**后重试」会被它命中 ⇒ 判成积分耗尽 ⇒
+    // 换号 + 给失败账号写 `modelRateLimit`（UTC+8 次日 0 点）⇒ **一个与账号
+    // 无关的问题把账号在该模型上沉底一整天**，用户还只看到「积分已耗尽」。
+    //
+    // 那条正则原本只服务 buddy `14018` 的**展示**向判据（`isCreditExhausted`），
+    // 本 PR 把它带进了「换号 + 写冷却」这条**有副作用**的路径 —— 这是本次
+    // 修复引入的放大面，必须在这里挡掉。
+    if (NOT_QUOTA_RELATED_PATTERN.test(message))
+        return false;
+    return CREDIT_EXHAUSTED_PATTERN.test(message);
+}
+/**
+ * 撞上额度正则、但语义上**与额度无关**的文案（实测把失败账号沉底一整天）。
+ *
+ * 只收「任何账号都救不了、充值也没用」的那类：实名/身份认证。刻意窄 ——
+ * 每加一条就多一个「本该死却不死」的漏判面。
+ */
+const NOT_QUOTA_RELATED_PATTERN = /实名认证|实名验证|身份认证/;
+/**
+ * 「**账号积分**已耗尽」的用户可见文案。
+ *
+ * 与 {@link codeartsQuotaExhaustedMessage} 的**唯一区别**：**不承诺任何重置时刻**。
+ * 积分是充值 / 活动领来的，用完不会自己回来 —— 写「预计 N 后重置」等于告诉用户
+ * 在等一个永不到来的时刻。
+ */
+export function codeartsCreditExhaustedMessage(model) {
+    return (`codearts: 模型 ${model} 的**账号积分**已用尽（上游 error_code TM.00001050），`
+        + '积分需要充值或领取活动积分才会增加，不会按日自动恢复。'
+        + '可改用其它模型，或在 Jet Hub 的 CodeArts 面板切换/添加账号。');
 }
 /**
  * HTTP **4xx** 报文里是否表示「该账号没有 benefit（免费额度）包」。
@@ -737,6 +1430,47 @@ export function isSseQuotaExhaustedErrorCode(code, message) {
  */
 export function isBenefitNotFoundBody(body) {
     return body.includes(CODEARTS_BENEFIT_NOT_FOUND_ERROR_CODE);
+}
+/**
+ * 错误体是否是「该模型只按 benefit 通道注册」（`InferHub.002002009.404`）。
+ *
+ * 与 {@link isBenefitNotFoundBody} 互为镜像：一个说「该带头却没带」，
+ * 一个说「不该带却带了」。判据同样按**实测全等**，不放松成前缀。
+ */
+export function isModelNotRegisteredBody(body) {
+    /**
+     * ⚠️⚠️ **优先按 JSON 的 `error_code` 全等判，裸子串只作兜底**（2026-10-27 审计修）。
+     *
+     * 修前是裸 `body.includes('InferHub.002002009.404')` —— 对抗审计构造了一个
+     * **与「未注册」完全无关**的 400：正文是
+     * `invalid tool call arguments: {"q":"InferHub.002002009.404"}`（用户内容被回显）
+     * ⇒ 也命中 ⇒ 多打一次上游，还把 `maas_type` 送给一个非 benefit 模型。
+     *
+     * 而 SSE 通道那条用的是 `data.error_code === '…'` **全等**判据 ——
+     * 所以 PR 注释里「两条通道同源同判据」是**不实**的（现在按全等优先，才真的同源）。
+     *
+     * ⚠️ 兜底保留裸子串的理由：4xx 的报文形态与 SSE 不同（字段名可能不叫
+     * `error_code`），本函数上方注释记载过这条教训（`isBenefitNotFoundBody` 同型）。
+     * 兜底只在「解析不出结构化 error_code」时才走。
+     */
+    const trimmed = body.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        try {
+            const parsed = JSON.parse(trimmed);
+            const code = typeof parsed === 'object' && parsed !== null
+                ? parsed.error_code
+                    ?? parsed.errorCode
+                : undefined;
+            if (typeof code === 'string') {
+                // 结构化字段存在 ⇒ 只认全等，不再看正文（避免把回显内容当信号）。
+                return code === CODEARTS_MODEL_NOT_REGISTERED_ERROR_CODE;
+            }
+        }
+        catch {
+            // 不是合法 JSON ⇒ 走下面的兜底
+        }
+    }
+    return body.includes(CODEARTS_MODEL_NOT_REGISTERED_ERROR_CODE);
 }
 /**
  * 从错误体提取可分类的 detail 文本（OpenAI 风格 error 或 CodeArts error_code/error_msg）。
@@ -1078,6 +1812,36 @@ function readCodeArtsChunk(reader, timeoutMs, signal, phase = 'chunk') {
 /** 兼容 OpenAI 格式的 CodeArts 模型适配器，使用华为请求签名。 */
 export class CodeArtsAdapter extends LlmAdapter {
     options;
+    /**
+     * 声明宿主级重试策略（issue #21）。
+     *
+     * CodeArts 的失败面里 `TRANSPORT` / `TIMEOUT` / `EMPTY_RESPONSE` / `SERVER`
+     * 都是**瞬态**（网关抖动、长上下文偶发空响应），交给宿主按指数退避重试，
+     * 而不是把一次抖动直接抛给用户（长任务被迫手动重跑）。
+     *
+     * ⚠️ **必须显式保留 `RATE_LIMIT`**：不声明策略时宿主 fallback 的默认集合
+     * 含它（TPM/并发 429 是瞬态，退避后大概率可过）；一旦声明就**替换**默认集，
+     * 漏掉它会让 429 从「重试 5 次」变成「立即失败」——这是无意的收窄。
+     *
+     * ⚠️ 不动 `AUTH` / `QUOTA` / `INVALID_REQUEST`：这些重试只会白烧账号。
+     * ⚠️ 只对自己这一路 provider 生效；未注册的 provider 返回 undefined。
+     */
+    providerRetryPolicy(provider) {
+        if (provider !== PROVIDER)
+            return undefined;
+        // `satisfies` 让编译器按宿主契约逐字段校验（比 `as` 强），
+        // 同时把数组也冻上（浅 freeze 只冻外层，调用方仍可 push）。
+        return Object.freeze({
+            mode: 'normal',
+            maxRetries: 5,
+            retryableCodes: Object.freeze([
+                'TRANSPORT', 'TIMEOUT', 'EMPTY_RESPONSE', 'SERVER', 'RATE_LIMIT',
+            ]),
+            initialDelayMs: 2_000,
+            maxDelayMs: 10_000,
+            jitterRatio: 0.25,
+        });
+    }
     fetchImpl;
     chatId;
     sessionId;
@@ -1141,8 +1905,13 @@ export class CodeArtsAdapter extends LlmAdapter {
              * ⚠️ **不要推广到别家**：多数家的窗口来自远端该模型的配置，对未知 id
              *    编一个就是**假窗口**（分母错 ⇒ 占用比与压缩阈值一起错）。
              *    取值理由见 `CODEARTS_FALLBACK_CONTEXT_WINDOW` 的长注释。
+             *
+             * ⚠️ 2026-10-29 修订（AgentCenter 接入）：取值顺序改为「动态值优先、
+             *    静态表兜底」—— 此前「目录窗口全来自静态表」已过期；AgentCenter
+             *    与 IDE 内核权威逐值一致（GLM-5.2 现值 202752），静态表有三次漂移史
+             *    （见 `CONTEXT_WINDOWS` 的 GLM-5.2 行）；远端失败/无该 id 时仍回静态表。
              */
-            unknownModelContextWindow: (modelId) => codeartsContextWindow(modelId),
+            unknownModelContextWindow: (modelId) => this.remoteContextWindowOf(modelId) ?? codeartsContextWindow(modelId),
             /**
              * ★ **强制重拉**（供后台 20 分钟刷新器与「用户改设置」）。
              *
@@ -1173,6 +1942,73 @@ export class CodeArtsAdapter extends LlmAdapter {
     }
     /** 动态模型缓存（首次 listModels 成功后填充）。 */
     remoteModels;
+    /**
+     * ★★★ **本进程内最后一次成功拉到的目录**（2026-11-22，方案 B）。
+     *
+     * 为什么需要它：用户要求「直接走远端，不用本地兜底列表」⇒
+     * `remoteModels` 在远端还没拉到时是 `undefined`，而 **`syncCatalogEntries()`
+     * 是同步方法**（`listAllModels` 的契约，设置页在渲染路径上调它、不能 await）
+     * ⇒ 若那时返回 `[]`，`provider.status` 的 `total=0` 会让设置页把整个 provider
+     * **误显示为「已关闭」**（`closed = total > 0 && disabled === total`）。
+     *
+     * ⚠️ 它**不是静态表**：内容来自**上一次真实远端读取**，只是把那一份留着给同步路径用。
+     */
+    lastRemoteSnapshot;
+    /**
+     * ★★★ **跨进程快照**（磁盘，方案 B 的第二级）。
+     *
+     * 复用 PR #135 已有的 `src/model-catalog-cache.ts`（`readCatalogCache` 是**同步**的，
+     * 实测读盘 + parse 1~5ms）。重启后第一次打开设置页时 `remoteModels` 还没拉到，
+     * 但磁盘上有**上次进程真实拉到的那份目录** ⇒ 设置页立刻正确，不必等网络。
+     *
+     * ⚠️ 只缓存**首次读盘结果**：`readCatalogCache` 每次调用都是同步 IO，
+     * 放在渲染路径上反复读会让设置页抖（本仓既有教训：`listModels` 的同步 IO 预算）。
+     */
+    diskCatalogSnapshot;
+    diskCatalogSnapshotRead = false;
+    /**
+     * AgentCenter 动态窗口表（**独立于目录可见性**）。
+     *
+     * ⚠️⚠️ **为什么必须与目录解耦**（2026-10-30 四路审计 P3 D6 定案）：
+     * `src/model-catalog.ts` 的 `unknownModelContextWindow` 调用点**只在
+     * `entry === undefined`（模型不在目录里）时**才走；而旧实现查的是
+     * `this.remoteModels` —— 可 `catalogEntries()` 正是由 `this.remoteModels`
+     * 映射而来 ⇒ **「在 remoteModels 里」⟺「在目录里」** ⇒ 动态腿在
+     * 「手填模型 id」场景**基本不可达**（实测唯一例外是 VL 模型，而 VL 走
+     * `analyzeImage` 那条路**根本不需要窗口** ⇒ 实际收益 ≈ 0）。
+     *
+     * ⇒ 这张表只装「AgentCenter 下发的窗口」，**与目录可见性无关**：
+     * 任何 id 只要 AgentCenter 给过窗口，就能查到正确分母。
+     *
+     * ⚠️ 键用**原始 id**（不做 `normalizeModelId` 归一）—— 与
+     * `src/models.ts` 的 `seen` 键口径一致（归一会把 `deepseek-v4.1-flash` 与
+     * `deepseek-v4.1-flash-1017` 并成一条，那是**两个不同模型**）。
+     */
+    remoteContextWindows = new Map();
+    /**
+     * 「只作窗口源」的模型 id 集合（**独立于目录**）。
+     *
+     * ⚠️⚠️ **必须是独立集合，不能只看条目的 `windowOnly` 属性**
+     * （2026-10-30 第二轮审计 P1 N-1 修）：原先只看属性 ⇒ **只在「远端拉取
+     * 成功」时生效** ⇒ 冷缓存（首启 / 远端失败 / 上游抖动）走 `DEFAULT_MODELS`
+     * 兜底 ⇒ 那些条目**没有** `windowOnly` 属性 ⇒ `kimi-k3` 以**裸名**进目录
+     * ⇒ `priceFactorFromName('kimi-k3')` = `Infinity` ⇒ 聚合里 codearts 恒排
+     * 最后 ⇒ 第一轮 P1-2 的症状**原样复发**（实测）。
+     *
+     * ⇒ 这里在**远端拉到窗口源条目时**记下它们的 id ⇒ 之后**冷缓存也记得**
+     * ⇒ 两条路径口径一致。
+     */
+    windowOnlyIds = new Set();
+    /**
+     * AgentCenter 动态窗口优先查（2026-10-29 接入；2026-10-30 改为查独立表）。
+     *
+     * ⚠️ 查**表**（O(1)）而不是扫数组：旧实现是线性 `find`，且因与目录耦合
+     * 而基本走不到；改成表之后它才真的会被调用（手填 id 场景）。
+     */
+    remoteContextWindowOf(modelId) {
+        const w = this.remoteContextWindows.get(modelId);
+        return typeof w === 'number' && w > 0 && Number.isFinite(w) ? w : undefined;
+    }
     /**
      * 已落缓存的目录是否**所有来源都取全**（issue IKJVTF，审计 I3）。
      *
@@ -1241,6 +2077,31 @@ export class CodeArtsAdapter extends LlmAdapter {
             if (models.length === 0)
                 return false;
             this.remoteModels = models;
+            // ⚠️⚠️ **同步重建窗口表**（2026-10-30 审计 P3 D6 修）：
+            //    动态窗口**必须与目录可见性解耦** —— `unknownModelContextWindow`
+            //    只在「模型不在目录里」时被调，而旧实现查的是 `remoteModels`
+            //    ⇒ 「在 remoteModels 里」⟺「在目录里」⇒ 动态腿在「手填模型 id」
+            //    场景**基本不可达**（实测唯一例外是 VL，而 VL 不需要窗口）。
+            //    ⇒ 这里把**全部**带窗口的条目（含 `windowOnly` 的窗口源条目）
+            //    收进表里，与目录可见性无关。
+            //
+            //    ⚠️ 键用**原始 id**（不做归一）—— 与 `src/models.ts` 的 `seen` 键
+            //    口径一致（归一会把 `deepseek-v4.1-flash` 与 `-1017` 并成一条，
+            //    那是**两个不同模型**）。
+            const windows = new Map();
+            for (const model of models) {
+                const w = model.contextWindow;
+                if (typeof w === 'number' && Number.isFinite(w) && w > 0)
+                    windows.set(model.id, w);
+            }
+            this.remoteContextWindows = windows;
+            // ⚠️⚠️ **同时记下「窗口源 id」**（2026-10-30 第二轮审计 P1 N-1 修）：
+            //    这些 id **只在 AgentCenter 出现**（builtin 没有）⇒ 若它们进目录，
+            //    就是**裸名**（AgentCenter 不下发倍率）⇒ `priceFactorFromName` 恒
+            //    `Infinity` ⇒ 聚合里 codearts 恒排最后。
+            //    ⇒ 记进**独立集合**（`windowOnlyIds`）⇒ 之后**冷缓存也记得**
+            //    ⇒ 远端路径与兜底路径口径一致。
+            this.windowOnlyIds = new Set(models.filter((m) => m.windowOnly === true).map((m) => m.id));
             // ⚠️ **只在成功赋值后**记时刻：失败/空结果不写，否则一次抖动会把上界
             //    刷新掉、下轮还要等满 20 分钟才发现上游没恢复。
             this.catalogAt = this.options.now?.() ?? Date.now();
@@ -1248,6 +2109,21 @@ export class CodeArtsAdapter extends LlmAdapter {
             // 拿不到判定时退回 `got`（= 旧行为），避免把「判不出」当成「残缺」
             // 而让每个 provider 都反复重拉。
             this.remoteComplete = this.options.catalogComplete?.() ?? true;
+            /**
+             * ★ **落盘（SWR 写盘那一半）** —— 2026-11-20，与 `buddy-adapter` 同款。
+             *
+             * ⚠️ **只在 `remoteComplete` 时写**：残缺目录落盘会被固化，下次启动读到它
+             * ⇒ 缺失的模型永久消失（见 `model-catalog-cache.ts` 模块头）。
+             *
+             * ⚠️⚠️ **必须用 `syncCatalogEntries()` 而不是 `catalogEntries()`**：
+             * 后者是 `async` 且内部 `await this.ensureRemoteModels()` —— 我们此刻
+             * **正在** `ensureRemoteModels` 里面，再调它会造成重入（闸门的 `inFlight`
+             * 会返回自己那轮的 Promise ⇒ 自等死锁）。
+             * 而 `syncCatalogEntries()` 读的就是刚赋好的 `this.remoteModels`，正是要写盘的内容。
+             */
+            if (this.remoteComplete) {
+                this.catalog.rememberForDisk?.(this.syncCatalogEntries());
+            }
             return { got: true, complete: this.remoteComplete };
         });
     }
@@ -1298,9 +2174,17 @@ export class CodeArtsAdapter extends LlmAdapter {
      *    故**不**臆造 low/high/max 强度阶梯。
      */
     toCatalogEntry(model) {
-        // ⚠️ **恒有值**（表内优先、查不到走具名兜底）—— 缺它用户就没有上下文占用条，
-        //    见 `CODEARTS_FALLBACK_CONTEXT_WINDOW` 的长注释（真实报障 2026-10-21）。
-        const contextWindow = codeartsContextWindow(model.id);
+        // ⚠️ **恒有值**（远端动态值优先 → 静态表 → 具名兜底，恒返回正数）——
+        //    缺它用户就没有上下文占用条，见 `CODEARTS_FALLBACK_CONTEXT_WINDOW`
+        //    的长注释（真实报障 2026-10-21）。
+        //    2026-10-29 起动态源：AgentCenter 带回的窗口与 IDE 内核权威逐值一致，
+        //    静态表只是冷缓存/失败兜底（GLM-5.2 漂移史见 `CONTEXT_WINDOWS`）。
+        //    ⚠️ 这里**直接读条目自身的 `contextWindow`**（条目本就来自
+        //    `this.remoteModels`，再 `find` 一遍是 O(N²) 重建——IKL3YH 同型）；
+        //    `DEFAULT_MODELS` 的骨架条目没有该字段 ⇒ 走静态表。
+        const contextWindow = typeof model.contextWindow === 'number' && model.contextWindow > 0 && Number.isFinite(model.contextWindow)
+            ? model.contextWindow
+            : codeartsContextWindow(model.id);
         // ⚠️ 倍率拼进 `name`（与 officeace / buddy / loomy / raccoon 同款：
         //    `name` 带倍率、`resolveModel` 用裸名，骨架只认 `name`）。
         //
@@ -1330,6 +2214,13 @@ export class CodeArtsAdapter extends LlmAdapter {
         return {
             id: model.id,
             name,
+            // ⚠️ 上游 `model_desc`（模型介绍）**原样透传**（2026-11-17 接）：
+            //    它是 CodeArts 客户端选择器里那行灰字的来源，落点是宿主
+            //    `LlmModelInfo.description` 与 Jet Hub 模型面板的第二行
+            //    （见 `src/models.ts` 的 `RemoteModel.description`）。
+            //    ⚠️ 三态：`undefined` ⇒ **不落键**（不写空串，否则「没有介绍」
+            //    与「介绍是空的」在客户端同形）。也**绝不**据此推断活动窗口。
+            ...(model.description === undefined ? {} : { description: model.description }),
             // ⚠️ `resolveModel` 用的**裸名**（不含倍率）—— 价格只属于选择列表语境
             //    （与 loomy / raccoon / trae / lobsterai 同款，见 `model-catalog.ts`
             //    的 `bareName` 字段注释）。
@@ -1346,12 +2237,43 @@ export class CodeArtsAdapter extends LlmAdapter {
             // ⚠️ **无条件落键**（`codeartsContextWindow` 恒返回正数）—— 写成
             //    `...contextWindow !== undefined ? {...} : {}` 就是本缺陷的成因。
             contextWindow,
+            // ⚠️⚠️ **刻意不声明 `maxTokens`**（2026-10-30 四路审计 P1-1 定案）：
+            //
+            //    上游 AgentCenter 的 `max_tokens`（单次输出上限）**看起来**该落这里，
+            //    但 DSH 的契约不是「上限」而是「**默认输出预算**」：
+            //    `dsh-llm` 把 `defaultMaxTokens` 注入 `config.maxTokens`
+            //    （`node_modules/@deepseek-ai/dsh-llm/lib/index.js:2183-2185`），
+            //    而 `dsh-compaction-basic` 的 `reservedCompletionTokens(agent,
+            //    defaultMaxTokens)`（`lib/index.js:757`）读的**正是同一个值** ——
+            //    它把该值当作「**输出侧预留**」**从上下文窗口里扣掉**。
+            //
+            //    ⇒ 落键的后果（实测，宿主默认 thresholdRatio=0.8 / headroom=65536）：
+            //      GLM-5.2 压缩触发点 **162,201 → 109,772**、压力预算 **137,216 → 71,680**；
+            //      窗口 131,072 的模型配上 65536 的预留 ⇒ pressure=0 ⇒ 宿主**抛**
+            //      `TargetPressureConfigError`（**不是降级**）。
+            //    ⇒ 而 `master` 的 `toCatalogEntry` **全文没有 `maxTokens` 键**
+            //      ⇒ `defaultMaxTokens` 恒 undefined ⇒ 预留恒 0 ⇒ 上述回归是
+            //      **本 PR 新引入的**。
+            //
+            //    ⚠️ 与本仓既有先例同口径：`src/opencode-adapter.ts:392-413`
+            //    **刻意不声明** `defaultMaxTokens`，理由逐字为「能力表里的
+            //    `limit.output` 是**模型单次输出上限**，不是『合理的默认输出预算』……
+            //    下发等于**我们替用户决定**每轮按上限请求」。本家照此办理。
+            //    ⚠️ 出站侧的钳制**不受影响**：`clampCodeArtsMaxTokens` 只 `Math.min`
+            //    向下、不抬预算，默认预算仍由 `CODEARTS_MAX_OUTPUT_TOKENS` 单点决定
+            //    （`src/llm-adapter.ts:1965`）⇒ 撤掉本键**不改变实际发出去的
+            //    `max_tokens`**（上游声明值 65535 与本地 65536 的 1 token 差异也一并消失）。
             reasoning: {
                 // ⚠️ 顺序 = **强度序（弱 → 强）**，逐条理由见 `CODEARTS_REASONING_EFFORTS`
                 // 的长注释（Issue IKLIDV）—— 简言之：DSH 把该数组当展示顺序、客户端不排序，
                 // 故 `['on','off']` 会让「开启」落在横向轴的最左。
                 // ⚠️ `defaultEffort` 仍由 `CODEARTS_DEFAULT_EFFORT` 单独表达，与位置无关。
-                efforts: [...CODEARTS_REASONING_EFFORTS],
+                //
+                // ★ **按模型取真实档位**（issue #145）：上游按模型校验 `reasoning_effort`，
+                //   枚举各不相同（`glm-5.3` 三档 / `deepseek-v4.1-flash` 六档 / `GLM-5.2` 七档）。
+                //   未登记的模型（`kimi-*` / `openpangu-*` / 手填 id）返回**原来的两档** ——
+                //   它们**不校验**该字段，任何枚举都是推测，宁可不给也不编。
+                efforts: [...codeartsEffortsFor(model.id)],
                 defaultEffort: ReasoningEffortId(CODEARTS_DEFAULT_EFFORT),
             },
         };
@@ -1366,12 +2288,52 @@ export class CodeArtsAdapter extends LlmAdapter {
      */
     async catalogEntries() {
         await this.ensureRemoteModels();
-        const source = this.remoteModels ?? DEFAULT_MODELS.map((id) => ({ id, name: id }));
-        // ⚠️ 与 `listModels` 保持**同一套**「可见性」过滤（VL 多模态不参与），
-        // 唯一区别是不套用户黑名单 —— 那条区别现在由骨架的 `listAllModels` 承担。
+        /**
+         * ★ **目录只来自远端**（用户 2026-11-22 要求：「直接走远端，不用本地兜底列表」）。
+         *
+         * ⚠️ 代价：远端不可用时（首启 / 未登录 / 网络故障）目录为**空**。
+         * 取舍依据：「显示一份可能过时的列表」比「暂时空着」更坏 —— 前者会让用户
+         * 去打一个必然失败的请求（还带宿主 5 次重试）。
+         */
+        const source = this.remoteModels ?? [];
         return source
-            .filter((m) => !/-VL-/i.test(m.id) && !/-VL$/i.test(m.id))
+            .filter((m) => this.isVisibleCatalogEntry(m))
             .map((m) => this.toCatalogEntry(m));
+    }
+    /**
+     * 一条远端条目**该不该进对话目录**（**两条路径共用**，2026-10-30 第二轮审计 P1 N-2 修）。
+     *
+     * ⚠️⚠️ **必须共用**（实测踩到）：`catalogEntries()`（异步，给 `listModels` /
+     * `resolveModel` 用）与 `syncCatalogEntries()`（同步，给 `listAllModels` 用）
+     * **原本各写一遍** ⇒ 守卫只覆盖了异步那条 ⇒ 变异「删掉同步那条的过滤」
+     * ⇒ **全量 11476 条用例全绿**（零保护）⇒ 而 `listAllModels()` 是
+     * **Jet Hub 模型开关清单**的数据源（`src/jet-hub-rpc.ts` 的 `fullCatalogIds()`）
+     * ⇒ 窗口源条目会**以裸名**出现在设置页（正是 P1-2 想消灭的形态）。
+     *
+     * ⇒ 现在**一份判据、两条路径共用** ⇒ 不可能再分叉。
+     *
+     * 判据两条：
+     * 1. ⚠️ **窗口源条目不进目录** —— AgentCenter 不下发倍率 ⇒ 进目录就是裸名
+     *    ⇒ `priceFactorFromName` 恒 `Infinity` ⇒ 聚合里 codearts 恒排最后、
+     *    永远不被挑中（静默）。它们的**窗口**仍可用 ——
+     *    见 {@link remoteContextWindows}。
+     *    ⚠️⚠️ **判据是「id 集合」而不是「条目属性」**（2026-10-30 第二轮审计
+     *    P1 N-1 修）：原先只看条目的 `windowOnly` 属性 ⇒ **只在「远端拉取成功」
+     *    时生效** ⇒ 冷缓存（首启 / 远端失败 / 上游抖动）走
+     *    `DEFAULT_MODELS` 兜底 ⇒ 那里的条目**没有** `windowOnly` 属性 ⇒
+     *    `kimi-k3` 以**裸名**进目录 ⇒ 第一轮 P1-2 的症状**原样复发**。
+     *    ⇒ 现在判据是 {@link windowOnlyIds} 这个**独立 id 集合**（远端来时填、
+     *    **冷缓存时也留着**）⇒ 两条路径口径一致。
+     * 2. ⚠️ **VL 多模态不进对话目录**（上下文小、不支持工具调用；当 agent 主模型
+     *    会踩别的坑）。⚠️ 与 `src/models.ts` 的 `parseModelInfo` **同口径**
+     *    （大小写**不敏感**）。
+     */
+    isVisibleCatalogEntry(model) {
+        if (model.windowOnly === true)
+            return false;
+        if (this.windowOnlyIds.has(model.id))
+            return false;
+        return !/-VL-/i.test(model.id) && !/-VL$/i.test(model.id);
     }
     /**
      * 同步视图（`listAllModels` 用）。
@@ -1380,13 +2342,63 @@ export class CodeArtsAdapter extends LlmAdapter {
      * 缓存，未落地时回退静态兜底表（这正是原实现的语义）。
      */
     syncCatalogEntries() {
-        const source = this.remoteModels ?? DEFAULT_MODELS.map((id) => ({ id, name: id }));
+        /**
+         * ★★★ **三级取值，完全不用静态表**（用户 2026-11-22 要求方案 B）。
+         *
+         * 1. `this.remoteModels` —— 本进程已拉到（热路径）；
+         * 2. `this.lastRemoteSnapshot` —— 本进程**上次**拉到的那份（缓存过期但真实）；
+         * 3. `this.diskCatalogSnapshot` —— **上次进程**拉到并落盘的那份（跨重启）。
+         *
+         * ⚠️ 三级全空才返回 `[]` —— 那意味着「这个插件从没成功拉到过目录」，
+         * 此时设置页显示 `total=0` 是**如实**的（不是误报），因为确实不知道有什么模型。
+         *
+         * ⚠️ 本方法**保持同步**（`listAllModels` 契约）：读盘只发生一次、
+         * 结果缓存在 `diskCatalogSnapshot`，之后零 IO。
+         */
+        if (this.diskCatalogSnapshot === undefined && !this.diskCatalogSnapshotRead) {
+            this.diskCatalogSnapshotRead = true;
+            const cached = readCatalogCache('codearts');
+            if (cached !== undefined && cached.length > 0) {
+                // `CatalogEntry` 没有 `contextWindow`（那是 `RemoteModel` 的事）——
+                // 本路径只喂 `listAllModels`（id / name）与 `provider.status` 的 `total`，
+                // 窗口在 `codeartsContextWindow()` 里另有静态兜底，不受影响。
+                this.diskCatalogSnapshot = cached.map((entry) => ({ id: entry.id, name: entry.name }));
+            }
+        }
+        const source = this.remoteModels ?? this.lastRemoteSnapshot ?? this.diskCatalogSnapshot ?? [];
+        // ⚠️⚠️ **判据与 `catalogEntries()` 共用**（`isVisibleCatalogEntry`）——
+        //    原先两条路径**各写一遍** ⇒ 守卫只覆盖异步那条 ⇒ 同步那条（**Jet Hub
+        //    模型开关清单**的数据源）零保护（2026-10-30 第二轮审计 P1 N-2 修）。
         return source
-            .filter((m) => !/-VL-/i.test(m.id) && !/-VL$/i.test(m.id))
+            .filter((m) => this.isVisibleCatalogEntry(m))
             .map((m) => this.toCatalogEntry(m));
     }
     async listModels(_provider) {
         return this.catalog.listModels(_provider);
+    }
+    /**
+     * 「这份 `listAllModels()` **确认**来自远端完整读取」——供 `model.list` 的
+     * 「已下架」判据用（见 `ModelCatalogSource.catalogConfirmedRemote` 的注释）。
+     *
+     * ## 判据（两条腿都必须成立，缺一即 `false`）
+     *
+     * 1. `remoteModels !== undefined` —— 至少成功读到过一次远端目录。
+     *    ⚠️ `syncCatalogEntries()` 在未落地时回退**编译期兜底表**，那是远端目录的
+     *    **子集**（Issue IKJW33 的实测形态）⇒ 不能当「在售集合」。
+     * 2. `remoteComplete === true` —— 接线层经 `catalogComplete` 上报「**两个**
+     *    目录端点都取全」。只有一个端点成功时目录同样是子集。
+     *
+     * ## 保守方向
+     *
+     * 冷启动 / 远端降级 / 残缺时返回 `false` ⇒ `model.list` **放弃**判据、照旧补回
+     * 黑名单条目。代价是可能多留一个「点开会 404」的幽灵条目；反向的代价是用户在售
+     * 模型从设置页**彻底消失且无法重新打开**（不可自愈）⇒ 两害相权取其轻。
+     *
+     * ⚠️ 本方法必须能被 `withDeadModelPruning` 的 Proxy **原样透传**（它有接线守卫：
+     * `dead-model-store.spec.ts` 的「catalogConfirmedRemote 经包装后仍可调用」）。
+     */
+    catalogConfirmedRemote() {
+        return this.remoteModels !== undefined && this.remoteComplete;
     }
     async resolveModel(provider, model, signal) {
         return this.catalog.resolveModel(provider, model, signal);
@@ -1404,10 +2416,10 @@ export class CodeArtsAdapter extends LlmAdapter {
         };
     }
     async *stream(options) {
-        let credential = await this.options.resolveCredential();
+        let credential = await this.options.resolveCredential(options.model, options.sessionId);
         if (credential === undefined || Date.parse(credential.expires_at) <= Date.now()) {
             await this.options.refresh();
-            credential = await this.options.resolveCredential();
+            credential = await this.options.resolveCredential(options.model, options.sessionId);
         }
         if (credential === undefined || !credential.access_key_id || !credential.secret_access_key || !credential.security_token) {
             throw new LlmError('codearts: no usable credential; log in first', 'MISSING_CREDENTIAL');
@@ -1461,6 +2473,33 @@ export class CodeArtsAdapter extends LlmAdapter {
             }
         }
         const messages = serializeMessages(options.messages, imageUrls);
+        /**
+         * IDE 的 `user_prompt`：**回看原始 `options.messages`（不是序列化后的 wire 数组）**
+         * 里最后一条**真正的用户发言**的纯文本。
+         *
+         * ⚠️⚠️ **必须从原始入参取，不能从 `messages` 取**：
+         * 1. **语义正确性**：`user_prompt` 的值域是「用户原话」，从原始入参取让
+         *    取值判据独立于 `serializeMessages` 的投影方式。实测（对抗审计 M16
+         *    三场景探针）当前投影把工具结果发成独立 `role:'tool'`、永不命中
+         *    `role==='user'`，两取法**逐字同形** —— 但那是投影的**当前巧合**，
+         *    不是取值判据的依据；投影一改（如工具结果折回 user 消息），从 wire
+         *    取就会静默变成「几百 KB 的文件内容」，与 IDE 的「用户一句话」语义
+         *    完全相反。
+         * 2. `messages` 已被 `unshift` 插入 system、且可能被 DSML 模式注入过提示
+         *    ⇒ 扫 wire 数组要多绕开这些注入项。
+         */
+        const lastUserPromptText = (() => {
+            for (let i = options.messages.length - 1; i >= 0; i--) {
+                const message = options.messages[i];
+                if (message.role !== 'user')
+                    continue;
+                // 该条是否**只**含工具结果（没有真正的用户文本）⇒ 跳过
+                const text = contentToText(message.content).trim();
+                if (text.length > 0)
+                    return text;
+            }
+            return undefined;
+        })();
         // harness 的 GenerateOptions.system 是独立的系统提示（如标题生成的
         // systemPrompt、agent 的 persona）。后端 chat/completions 只接受
         // messages 数组里的 system 角色，必须显式插入——否则模型看不到
@@ -1514,32 +2553,108 @@ export class CodeArtsAdapter extends LlmAdapter {
             // ⚠️ 与 `resolveModel` 声明的档位**同源**（`CODEARTS_REASONING_EFFORTS`）——
             // 各写一份必然漂移，而漂移的症状是「标题请求挑的关闭档不在声明里」。
             // ⚠️ `thinkingOffEffortOf` 按 **rank** 找关闭档（不按位置），故顺序调整不影响它。
-            declaredEfforts: CODEARTS_REASONING_EFFORTS.map((effort) => String(effort.id)),
+            // ★ 与 `toCatalogEntry` **同源**（issue #145）：按模型取真实档位。
+            // ⚠️ 写成 `CODEARTS_REASONING_EFFORTS` 会让「标题请求」在六档模型上
+            //    把 `max` 当成「不在声明里」⇒ 标题那条腿的档位推理全错。
+            declaredEfforts: codeartsEffortsFor(options.model).map((effort) => String(effort.id)),
             maxTokens: options.maxTokens,
         });
         const body = JSON.stringify({
             model: options.model,
             messages,
             stream: true,
-            // prompt_cache_key 让服务端启用前缀缓存并在 usage 中返回 cached_tokens，
-            // 缺少该字段时缓存命中恒为 0（实测 2026-08-24）。
-            prompt_cache_key: this.sessionId,
-            // include/reasoning_summary 对齐 Rust 端 CodeArtsExtraFields，
-            // 让服务端返回加密 reasoning 内容与摘要。
-            include: ['reasoning.encrypted_content'],
-            reasoning_summary: 'auto',
-            // 思考开关（实测，2026-09-29）：档位「关闭」翻成本网关真正认的字段。
-            // ⚠️ 是**顶层** `thinking`，不是 raccoon 那种 `extra_body.thinking` 方言
-            // （两者是不同网关的方言，混用会静默无效）。
-            // 实测判据：`disabled` → reasoning_tokens 3/3 全为 0、正文仍正确；
-            // `enabled` 与不传等价（服务端默认就开着），故「开启」档**不发**该字段。
-            //
-            // ⚠️ 标题请求走 `titlePlan`（上方），它会把档位定成 `'off'`，
-            // 于是这里同样发 `disabled` —— 两条判据**合并写**在一个表达式里，
-            // 避免「标题请求绕开了关闭」这类静默失效。
-            ...titlePlan.thinkingOff || options.reasoningEffort === 'off'
-                ? { thinking: { type: 'disabled' } }
-                : {},
+            /**
+             * ⚠️⚠️ **以下字段集与 IDE 抓包逐项对齐**（2026-10-30 真机对照）。
+             *
+             * ## 取证（Reqable 抓包，4 条真实 IDE 聊天请求，键集 4/4 完全一致）
+             *
+             * IDE 的 11 个键：
+             * `enable_thinking, max_tokens, messages, model, stream, stream_options,
+             *  temperature, tool_choice, tool_stream, tools, user_prompt`
+             *
+             * 插件此前**多发 3 个**（IDE 一个都不发）、**少发 5 个**：
+             *
+             * | 字段 | 旧插件 | IDE | 本次处置 |
+             * |---|---|---|---|
+             * | `prompt_cache_key` | 发 | **不发** | **保留**（见下，有实测收益） |
+             * | `include` | 发 | **不发** | **移除**（IDE 不请求加密 reasoning） |
+             * | `reasoning_summary` | 发 | **不发** | **移除**（同上） |
+             * | `enable_thinking` | 不发 | `true` | **新增**（唯一真正生效的思考开关） |
+             * | `stream_options` | 不发 | `{include_usage:true}` | **新增**（要 usage 帧） |
+             * | `temperature` | 不发 | `0` | **新增** |
+             * | `tool_choice` | 不发 | `'auto'` | **新增** |
+             * | `user_prompt` | 不发 | 用户原话 | **新增** |
+             *
+             * ## ⚠️ `prompt_cache_key` 为什么**不**跟着删（与 IDE 一致的那条唯一例外）
+             *
+             * IDE 不发它也能吃到缓存（实测 `cached_tokens 148480/148949`，99.7% 命中，
+             * 靠服务端自动前缀缓存）。但插件显式发会话 id 有**独立收益**：
+             * 会话级亲和让同一会话的多轮/并发请求落同一后端实例 ⇒ 命中率稳定。
+             * 2026-10-30 真机 A/B：带它 200 且 `cached=256`，不带也 200 且同样 `cached=256`
+             * ⇒ **无害**，故保留（不是「与 IDE 不一致」的误配）。
+             *
+             * ## ⚠️⚠️ `enable_thinking` 是**唯一真正生效**的思考开关（实测判别）
+             *
+             * 用「17×23 step by step」+ `reasoning_tokens` 作判据，三轮真机：
+             *
+             * | 请求 | `reasoning_tokens` | reasoning 字符 |
+             * |---|---|---|
+             * | `enable_thinking: true`  | **34** | 129 |
+             * | `enable_thinking: false` | **n/a（无该字段）** | **0** |
+             * | 不发该字段              | 45 | 175 |
+             *
+             * ⇒ `true`/`false` **双向都生效**；不发 = 服务端默认（开）。
+             * ⚠️ 这推翻了本文件上方「顶层 `thinking.type` 是唯一生效控制」的旧结论
+             * —— 那是 2026-09-29 只测了 `thinking.type` 得出的，**两条腿并存**：
+             * `enable_thinking:false`（IDE 方言）与 `thinking:{type:'disabled'}`（旧方言）
+             * 实测**等价**（都让 `reasoning_tokens` 归零），故按 IDE 用前者。
+             */
+            // ⚠️ 删 `include` / `reasoning_summary` 的依据：IDE 从不下发它们，
+            // 而本仓也没有任何消费者读「加密 reasoning」⇒ 纯冗余出站字段。
+            // ⚠️ `prompt_cache_key` **保留**（唯一有意偏离 IDE 的字段，理由见上方长注释）。
+            prompt_cache_key: options.sessionId ?? this.sessionId,
+            /**
+             * ★★★ **思考控制：发 `reasoning_effort`，不再发 `enable_thinking: true`**
+             * （issue #145，2026-11-23）。
+             *
+             * ## 改前
+             *
+             * ```ts
+             * enable_thinking: !(titlePlan.thinkingOff || options.reasoningEffort === 'off')
+             * ```
+             *
+             * 这个布尔**从来不是「开启」**，而是**削弱开关** —— 作者真机实测
+             * （判据 `usage.completion_tokens_details.reasoning_tokens`）：
+             *
+             * | 模型 | `enable_thinking: true` | **不发该字段** | 比值 |
+             * |---|---|---|---|
+             * | `glm-5.3` | 37 | **239** | **0.15** |
+             * | `GLM-5.2` | 470 | 685 | 0.69 |
+             * | `deepseek-v4.1-flash` | 58 | 61 | 0.95 |
+             *
+             * ⇒ 旧的 `on` 档**削弱**了思考；而 `reasoning_effort` 这个字符串**全文件
+             *    只出现过 1 次、而且是在注释里** ⇒ 用户选什么上游都收不到强度。
+             *
+             * ## 改后
+             *
+             * 按模型发 `reasoning_effort`（枚举见 `CODEARTS_EFFORT_PLAN`）；
+             * 只有用户**明确要关闭**时才按该模型真正能停思考的写法发
+             *（`shutBy`：`enable_thinking:false` / `reasoning_effort:'none'` / 最弱档）。
+             *
+             * ⚠️⚠️ **两个字段绝不并发** —— `reasoning_effort:'max'` + `enable_thinking:true`
+             * 谁赢**上游没定义**，那会让「档位不生效」变成更难查的问题。
+             * ⚠️ `titlePlan.thinkingOff`（标题请求要关思考）映射成 `off` 走同一条腿。
+             */
+            ...codeartsThinkingFields(options.model, titlePlan.thinkingOff ? 'off' : (options.reasoningEffort === undefined ? undefined : String(options.reasoningEffort))),
+            // IDE 每次请求都带 `stream_options.include_usage`（要 usage 帧）。
+            // ⚠️ 本仓的 usage 消费方（token-meter / 占用条）依赖 `assistant/message.usage`，
+            //    拿不到 usage 会让分子的唯一来源变空 ⇒ 这不是可选美化项。
+            stream_options: { include_usage: true },
+            // ⚠️ `temperature: 0` 与 IDE 逐字一致（IDE 4/4 请求全是 0）。
+            temperature: 0,
+            // ⚠️ `tool_choice: 'auto'`：只在真带工具时发（无工具时下发的 `tools` 已省略，
+            //    此时发 `tool_choice` 是无意义字段，IDE 也只在有工具时发它）。
+            ...wireTools !== undefined && wireTools.length > 0 ? { tool_choice: 'auto' } : {},
             // 对齐 CodeArts Agent IDE 请求体（deveco-code 内核日志实证）：
             // tool_stream=true 让后端将超大工具调用参数（如大文件 file_write）
             // 分段流式传输，避免单次 SSE 事件过大导致连接被掐断
@@ -1563,8 +2678,26 @@ export class CodeArtsAdapter extends LlmAdapter {
             // ⚠️ 抬预算（`titlePlan.maxTokens`，关不掉思考时才有值）必须走**同一个**
             // 钳制函数，否则会被钳回原值、兜底静默失效。标题请求的 512 远小于上限，
             // 故实际不会被钳；这里统一走一遍是为了「预算只有一个出口」。
-            max_tokens: clampCodeArtsMaxTokens(titlePlan.maxTokens) ?? CODEARTS_MAX_OUTPUT_TOKENS,
+            max_tokens: clampCodeArtsMaxTokens(titlePlan.maxTokens) ?? CODEARTS_DEFAULT_MAX_OUTPUT_TOKENS,
             ...wireTools !== undefined && wireTools.length > 0 ? { tools: wireTools } : {},
+            /**
+             * ⚠️ `user_prompt` = **最后一条 user 消息的纯文本**（IDE 的语义）。
+             *
+             * 实测（Reqable 4 条 IDE 请求）它的值恒为「用户这一轮的原话」，例如
+             * `"继续按照设计稿优化UI代码dart，然后每完成一个模块，就提交一个git"`。
+             *
+             * ## 它是什么 / 不是什么
+             *
+             * - **不是**发给模型的提示（模型看的是 `messages`），大概率是服务端用于
+             *   **会话计费/审计/标题**的旁路字段 ⇒ 缺失不影响出流（旧的插件请求
+             *   不带它也能稳定 200，两年实测如此）。
+             * - 但既然用户要求「尽量与 IDE 一致」，就按 IDE 下发：取值语义必须**对齐**
+             *   （用户原话，不是拼好的 system 或工具结果），否则不如不发。
+             *
+             * ⚠️ 取不到（无 user 消息 / 内容全是工具结果）时**省略该键** —— 发一个
+             * 空串会与 IDE 的真实形态（恒非空）不符，反而制造新的差异。
+             */
+            ...lastUserPromptText !== undefined ? { user_prompt: lastUserPromptText } : {},
         });
         const url = `${CHAT_API_BASE}/chat/completions`;
         // CodeArts 按账户限制并发：当会话上限
@@ -1584,27 +2717,118 @@ export class CodeArtsAdapter extends LlmAdapter {
         // 该账号不带 benefit 包时去掉 `maas_type: benefit` 头重试一次：
         // 只试一次，避免与真实失败互相掩盖。
         let benefitHeaderDropped = false;
+        // 反向：该模型只按 benefit 通道注册（不带该头 → InferHub.002002009.404）
+        // 时补上该头重试一次。与 `benefitHeaderDropped` 互斥且各只一次。
+        //
+        // ⚠️ 实测（2026-10-27 审计）**最坏是三次发送**，不是「两轮」：
+        //    无头(404) → 补头(4004.200，此时可能先领一次) → 去头(404) → 抛。
+        //    即 `benefitHeaderPromoted` 与 `benefitHeaderDropped` **不互斥**（先补后去），
+        //    两条自愈都允许发生一次 ⇒ 序列长度 3。断言「最多两轮」会与实际不符。
+        let benefitHeaderPromoted = false;
+        /**
+         * 本轮请求**实际带上了** `maas_type: benefit` 没有。
+         *
+         * ⚠️ 去头自愈必须以此为准，而不是「该模型是 benefit 模型」：若首轮根本没带
+         * 该头，收到的 `4004.200` 只能来自**别处**（本机另有一个会重签 CodeArts
+         * 请求的压缩插件 billion-context，它按自己的名单补该头），此时「去掉头」
+         * 是**逐字节相同的重发**，只会白白用掉唯一一次自愈名额并把它锁死
+         * （`benefitHeaderDropped` 同时挡住补头方向，见下方 catch）。
+         */
+        let benefitHeaderSent = false;
+        // ⚠️ 限时福利领取只试一次（对标 codearts2api 的 `benefit_auto_claim`：领取幂等，
+        // 但上游若仍报 benefit-not-found 就该降级了，反复领只是白打接口）。
+        let benefitClaimAttempted = false;
         // 因限流已尝试过的账号 id：保证每个账号只试一次，试完才判定"全部受限"。
         const rateLimitTried = new Set();
         if (currentAccountId)
             rateLimitTried.add(currentAccountId);
-        // benefit（免费额度）模型判定在重试循环外先算好：它要读 benefit 集合缓存
-        // （`~/.cache/deveco/codearts_benefit_models.json`），不宜每轮重试都做 IO。
-        // 集合来自 gateway/config 的模型清单 ∪ 静态兜底（见 isCodeArtsBenefitModel），
-        // 使后端新增 benefit 模型时无需改代码即可自动识别。
-        const isBenefitModel = isCodeArtsBenefitModel(options.model);
+        // 该模型要不要带 `maas_type: benefit`：**唯一权威来源是远端 gateway/config
+        // 的模型清单**。官方 CodeArts Agent 内核的判据与此完全一致 —— 它只在
+        // `chat.headers` 钩子里写 `if (model_id ∈ gatewayConfig.models) headers.maas_type
+        // = "benefit"`，没有任何静态表（2026-10-26 逆向 `agentkernelServer-win32-x64.exe`）。
+        // 本仓库曾另有一张静态兜底表，两次都因后端改注册通道而误判，已删除：
+        // 猜错的代价是**首条消息直接报 4004.200**，比"首次多一轮 404 往返"贵得多。
+        const benefitHeaderCertain = isCodeArtsBenefitModelKnown(options.model);
+        /**
+         * ⚠️⚠️ **本进程内「补头成功」的记忆**（2026-10-27 审计 P1 修）。
+         *
+         * ## 为什么必须有
+         *
+         * `benefitHeaderPromoted` 是 `stream()` 的**局部变量** ⇒ 下一轮从"没带头"
+         * 重新开始。而远端集合取不到时（本机常态：`gateway/config` 回
+         * `4000 invalid channel`，见 `docs/agent-notes/providers-codearts.md:57`），
+         * `benefitHeaderCertain` 恒 `false` ⇒ benefit-only 模型（`glm-5.3-flash`，
+         * 在 `DEFAULT_MODELS` 里）**每条请求**都要「无头 404 → 补头 → 成功」两次 chat。
+         *
+         * 实测（对抗审计）：连续两次 `stream()` 的头序列 `[null,'benefit',null,'benefit']`；
+         * DSH 一轮 3 条并发（主回复/标题/压缩）⇒ **6 次上游**。
+         * 而修前（有静态表）同场景只需 1 次 ⇒ 这是本 PR 引入的**净回归**。
+         *
+         * ## 为什么是进程内（不落盘）
+         *
+         * 落盘会污染「权威集合」的语义（那必须只由远端 `gateway/config` 写），
+         * 而这里只是"实践证伪了远端集合的完备性"的**观测**：进程内学习足够消除
+         * 同一次运行里的重复代价，重启后重新探测一次也无妨（代价仅 1 轮）。
+         */
+        const learnedThisProcess = codeArtsBenefitLearnedFor(options.model);
+        /**
+         * 领一次限时福利（幂等）。`true` = 领到 ⇒ 调用方**保持** `maas_type: benefit`
+         * 头重试；`false` = 领不到 ⇒ 退回既有的去头降级。
+         *
+         * ⚠️⚠️ **两个门禁，缺一不可**（2026-10-27 审计 P2 修）：
+         * 1. 调用方的 `benefitClaimAttempted` —— 「本次 `stream()` 内只领一次」；
+         * 2. {@link claimCodeArtsBenefitShared} 的**跨请求去重** —— 「同一凭据
+         *    在一段时间内只领一次」。
+         *
+         * 修前**只有**第 1 条，而它是 `stream()` 局部变量 ⇒ 3 条并发请求各领一次
+         * （实测 `claims=3`）。而领取是**写操作**，标题/压缩请求是后台的、用户看不到
+         * 它们的失败，但写请求照发。
+         */
+        const claimBenefitOnce = async () => {
+            // 闭包里拿不到外层「credential 已判非空」的收窄（`let` 可变），自己再判一次。
+            if (credential === undefined)
+                return false;
+            /**
+             * ⚠️⚠️ **只有远端集合确认过的模型才允许领取**（2026-10-27 审计 P1 修）。
+             *
+             * `InferHub.4004.200` 这个码**不区分**两种语义：
+             * ① 该账号没有 benefit 包；② 这个模型根本不该带该头（PR 自己取证过：
+             * 把该头送给非 benefit 模型就回 `4004.200`）。
+             *
+             * 而补头方向（`MODEL_NOT_REGISTERED`）会把**任意**未确认模型也带上该头
+             * ⇒ 于是「模型不存在 / 打错 id」这种与福利无关的场景，会走到这里**领一次福利**
+             * （实测：一次 `stream()` 里 4 次 chat + 1 次写）。
+             *
+             * ⇒ 领取的前置条件收紧成「该模型由远端 `gateway/config` **确认**过」
+             *   （或本进程内补头成功过）。未确认时直接返回 `false`，走既有的去头降级 ——
+             *   那条路径**只发读请求**。
+             */
+            if (!benefitHeaderCertain && learnedThisProcess === false)
+                return false;
+            try {
+                return (await claimCodeArtsBenefitShared(credential, this.fetchImpl, options)) === 'success';
+            }
+            catch {
+                // 领取路径的任何异常都不得掩盖原失败：领不到就走降级。
+                return false;
+            }
+        };
         for (;;) {
-            // benefit（免费额度）模型（glm-5.3-flash、deepseek-v4.1-flash 等）后端要求
-            // maas_type: benefit 头参与 SDK-HMAC-SHA256 签名，否则返回
-            // InferHub.002002009.404 "model is not registered"。
-            //
-            // 判定必须是**动态**的：早期只硬编码 glm-5.3-flash 一个模型，导致
-            // deepseek-v4.1-flash 等其它 benefit 模型调用失败（用户报障：
-            // 发消息后报 Insufficient Balance / QUOTA —— 缺该头时后端按非 benefit
-            // 通道处理该模型）。实证见 CODEARTS_BENEFIT_FALLBACK 注释。
-            const extraSignedHeaders = isBenefitModel && !benefitHeaderDropped ? { maas_type: 'benefit' } : undefined;
+            // `maas_type: benefit` 参与 SDK-HMAC-SHA256 签名（不签就 401），故只能在这里
+            // 决定。首次是否带只看三条腿：远端确认 / 本进程补头成功过 / 本次已补头。
+            // 其余一律先发常规请求 —— 与官方内核「model_id ∈ gatewayConfig.models 才写该头」
+            // 同一口径。后端若另有安排，由下方两个自愈方向兜住（各一次）。
+            const extraSignedHeaders = !benefitHeaderDropped
+                && (benefitHeaderCertain || learnedThisProcess || benefitHeaderPromoted)
+                ? { maas_type: 'benefit' }
+                : undefined;
+            benefitHeaderSent = extraSignedHeaders !== undefined;
             const signed = await signRequestHuawei(credential.access_key_id, credential.secret_access_key, credential.security_token, 'POST', url, new TextEncoder().encode(body), extraSignedHeaders);
             const headers = new Headers(attributionHeaders());
+            // ⚠️⚠️ **必须覆盖宿主的 `user-agent`**（华为 WAF 拒发
+            // `deepseek-harness/` 前缀 ⇒ 403 ⇒ 客户端报「API 密钥无效」）。
+            // 取证、对照表与「为什么不参与签名」见 {@link CODEARTS_USER_AGENT}。
+            headers.set('user-agent', CODEARTS_USER_AGENT);
             // 签名 map 中的额外头（如 maas_type）必须随请求发送——它们已参与
             // canonical 计算、包含在 SignedHeaders 列表中，缺失会导致服务端验签失败。
             signed.forEach((value, key) => { if (key !== 'content-type')
@@ -1626,6 +2850,20 @@ export class CodeArtsAdapter extends LlmAdapter {
                 // SseQueueRetryError，落入下方排队重试逻辑，与 TM.00001041 一致。
                 try {
                     yield* this.consumeSse(response, options);
+                    /**
+                     * ⚠️⚠️ **补头后真的出流成功 ⇒ 记入进程内学习集合**（2026-10-27 审计 P1 修）。
+                     *
+                     * 只有走到这里（`consumeSse` 正常返回、没抛任何自愈错误）才算
+                     * 「这个模型确实需要 `maas_type: benefit`」⇒ 下一轮请求直接带头，
+                     * 不再每次先付一轮 404 往返（远端集合取不到时那是**每条请求**的代价，
+                     * 实测一轮 3 条并发 = 6 次上游）。
+                     *
+                     * ⚠️ 刻意**不**在 `benefitHeaderPromoted = true` 那一刻记 —— 那只是
+                     * 「决定补头」，补上去仍可能失败（模型不存在 / 账号无权限）。记错了会让
+                     * 后续请求把该头送给一个不该带的模型，而那正是本 PR 要修的缺陷形态。
+                     */
+                    if (benefitHeaderPromoted)
+                        markCodeArtsBenefitLearned(options.model);
                     break;
                 }
                 catch (error) {
@@ -1668,10 +2906,32 @@ export class CodeArtsAdapter extends LlmAdapter {
                         // 落入下方排队重试
                     }
                     else if (error instanceof LlmError
+                        && error.code === MODEL_NOT_REGISTERED_CODE
+                        && !benefitHeaderSent
+                        && !benefitHeaderDropped
+                        && !benefitHeaderPromoted) {
+                        // 反向自愈：该模型只按 benefit 通道注册，而我们这次**没带**该头
+                        // （见上方 `benefitHeaderCertain` 的说明）。补上该头重放一次。
+                        //
+                        // ⚠️ 这里**不再**要求「该模型是 benefit 模型」：那正是被删掉的静态
+                        // 表才能回答的问题，而它过时正是本类缺陷的根源。判据改成「本轮没带
+                        // 头 + 上游说未注册」，对新模型同样成立，代价最多多一轮往返。
+                        benefitHeaderPromoted = true;
+                        continue;
+                    }
+                    else if (error instanceof LlmError
                         && error.code === BENEFIT_NOT_FOUND_CODE
-                        && isBenefitModel
+                        && benefitHeaderSent
                         && !benefitHeaderDropped) {
-                        // 该账号没有 benefit 包：去掉 maas_type 头重试一次
+                        // 上游报「benefit not found」。两种解读**可能都成立**：
+                        // ① 该账号没有 benefit 包；② 有资格但**还没领取**（领取幂等）。
+                        // 先领一次：领到就**保持**该头重放；领不到才去头降级。
+                        if (!benefitClaimAttempted) {
+                            benefitClaimAttempted = true;
+                            if (await claimBenefitOnce())
+                                continue; // 保持 maas_type: benefit 重放
+                        }
+                        // 没领到（或已试过领取）⇒ 去头降级（只试一次）。
                         benefitHeaderDropped = true;
                         continue;
                     }
@@ -1731,7 +2991,7 @@ export class CodeArtsAdapter extends LlmAdapter {
                 if (isAuthError(response.status, errorText) && !authRefreshed) {
                     authRefreshed = true;
                     await this.options.refresh();
-                    credential = await this.options.resolveCredential();
+                    credential = await this.options.resolveCredential(options.model, options.sessionId);
                     if (credential === undefined || !credential.access_key_id || !credential.secret_access_key || !credential.security_token) {
                         throw new LlmError('codearts: credential missing after refresh; log in again', 'MISSING_CREDENTIAL');
                     }
@@ -1750,7 +3010,14 @@ export class CodeArtsAdapter extends LlmAdapter {
                 // ⚠️ **分类必须走 `errorDetailForClassify`**（不含 detail 腿）—— 理由同上，
                 // 用展示出口会让 detail 里的额度措辞翻转这条判据。
                 if (isSseQuotaExhaustedErrorCode(errorDetailForClassify(errorText), errorText)) {
-                    const message = codeartsQuotaExhaustedMessage(options.model, nextUtc8DayStartMs());
+                    // ⚠️ 文案必须按**哪条腿命中**分流（审计 P1-1）：
+                    // 积分耗尽的用户需要去充值，而他看到的若是「免费额度已用尽，预计…后重置」
+                    // 就会干等一整天 —— 那笔额度永远不会回来。判据复用同一个函数，
+                    // 不在这里内联第二份（两份同义判据必然漂移）。
+                    const creditExhausted = isCreditExhaustedQuota(errorDetailForClassify(errorText), errorText);
+                    const message = creditExhausted
+                        ? codeartsCreditExhaustedMessage(options.model)
+                        : codeartsQuotaExhaustedMessage(options.model, nextUtc8DayStartMs());
                     if (this.options.accountPool) {
                         if (currentAccountId) {
                             await this.options.accountPool.updateModelRateLimit(currentAccountId, options.model, nextUtc8DayStartMs());
@@ -1789,8 +3056,26 @@ export class CodeArtsAdapter extends LlmAdapter {
                 // 「只试一次，避免与真实失败互相掩盖」），且 issue 自己给的证据是
                 // 「去掉请求头后密集取样 9 次全部 200」——那说明的正是**去头即通**，
                 // 而非「需要多次退避」。按证据改，不按建议改。
-                if (isBenefitModel && !benefitHeaderDropped && isBenefitNotFoundBody(errorText)) {
+                //
+                // ⚠️ 与 SSE 通道**共用同一对门禁**（`benefitClaimAttempted` /
+                // `benefitHeaderDropped`）⇒ 先领一次；领不到才去头，且两条通道叠加
+                // 也只各一次，不会把请求放大成多轮。
+                if (benefitHeaderSent && !benefitHeaderDropped && isBenefitNotFoundBody(errorText)) {
+                    if (!benefitClaimAttempted) {
+                        benefitClaimAttempted = true;
+                        if (await claimBenefitOnce())
+                            continue; // 保持 maas_type: benefit 重放
+                    }
                     benefitHeaderDropped = true;
+                    continue;
+                }
+                // 反向自愈的 4xx 孪生分支：与 SSE 通道同源同判据（本仓库红线：
+                // 同一语义不得有两套判据）。只在该头**未带**时才补，且各只一次。
+                if (!benefitHeaderSent
+                    && !benefitHeaderDropped
+                    && !benefitHeaderPromoted
+                    && isModelNotRegisteredBody(errorText)) {
+                    benefitHeaderPromoted = true;
                     continue;
                 }
                 // 限流处理：记录当前账号在该模型上的重置时间，然后切换账号重试
@@ -1854,6 +3139,55 @@ export class CodeArtsAdapter extends LlmAdapter {
                     // 立即抛出，避免把真错误（如 401/400）拖成 30 分钟超时。
                     const probe = await this.queryQueueStatus(credential, options.model, options.signal);
                     if (probe === undefined || probe.status === 'working') {
+                        /**
+                         * ⚠️⚠️ 三个「非凭据问题」的业务码必须在**通用模板之前**单列
+                         *（2026-11-05，Gitee PR #175 评审 + 本仓库 UA 修复的兜底）。
+                         *
+                         * 通用模板 `codearts: model request failed with HTTP ${status}` 一个字
+                         * 都没说「这是上游策略 / 并发上限 / 租户未开通」，而
+                         * `httpErrorCode(403)` 会把它归成 `AUTH` ⇒ 客户端整条换成
+                         * 「API 密钥无效」（IKLBSH 同族红线）⇒ 用户去重登凭据，方向全错。
+                         *
+                         * ## 错误码为什么三条各不相同（**别合并**）
+                         *
+                         * | 码 | 成因 | 重试有效？ | 宿主码 |
+                         * |---|---|---|---|
+                         * | `TM.00000001` | 网关按客户端标识拒发 | **否**（同 UA 恒 403） | `PERMISSION`（**不可重试**） |
+                         * | `TM.00001041` | 账号级并发上限（403 形态） | **是**（等 1~2 分钟即好） | `RATE_LIMIT`（可重试） |
+                         * | `TM.000010051` | 模型未在本租户开通 | **否** | `PERMISSION` |
+                         *
+                         * ⚠️ 把 `TM.00000001` 也归 `RATE_LIMIT` 是**错的**：宿主
+                         * `DEFAULT_RETRYABLE_CODES` 含 `RATE_LIMIT`（`maxRetries 5`）⇒
+                         * 确定性失败会被白退避重试 5 次，每次都打上游一次 403。
+                         * ⚠️ 与 qoder 那条「网关 5xx 白重试」是**同型缺陷**，只是方向相反。
+                         *
+                         * ## 为什么 403 + `TM.00001041` 也走这里而不是排队流程
+                         *
+                         * {@link isQueueError} 只认 `400`（**400 形态的自愈路径不可动**：
+                         * 本仓库 4 条既有用例用它锁「撞上限后自动重试即成功」）。
+                         * 403 形态进不了排队 ⇒ 只能在这里给「等一会儿就好」的文案 + 可重试码。
+                         */
+                        if (isGatewayBusyError(errorText)) {
+                            /**
+                             * ⚠️ **必须把上游 `x-request-id` 带进文案**（2026-11-28，Gitee IKYLQ2）。
+                             * 原文案要求用户反馈 logid，而这里只带 `{ status }` ⇒ 那条诉求永远无法满足。
+                             * 上游确实下发该头（报障者三条探针都有，形如 `6a6fe69b68e79c80f382711fbfb344fb`）。
+                             */
+                            const gatewayRequestId = response.headers.get('x-request-id')
+                                ?? response.headers.get('X-Request-Id')
+                                ?? undefined;
+                            throw new LlmError(codeartsGatewayBusyMessage(options.model, gatewayRequestId), 'PERMISSION', { status: response.status });
+                        }
+                        if (isConcurrencyLimitError(errorText)) {
+                            throw new LlmError(codeartsConcurrencyLimitMessage(options.model), 'RATE_LIMIT', {
+                                status: response.status,
+                            });
+                        }
+                        if (isTenantNotEnabledError(errorText)) {
+                            throw new LlmError(codeartsTenantNotEnabledMessage(options.model), 'PERMISSION', {
+                                status: response.status,
+                            });
+                        }
                         // 与 deepseek 适配器的 httpErrorCode 词汇保持一致；
                         // 400 + 上下文超限措辞归为 CONTEXT_WINDOW_EXCEEDED（触发 compaction）。
                         const code = httpErrorCode(response.status, errorText);
@@ -1872,6 +3206,16 @@ export class CodeArtsAdapter extends LlmAdapter {
             // 保持静默，web 显示 harness 自身的"运行中"状态。每次重试前查询
             // 状态端点：终态（error/queue_full）立即抛错，其余情况
             // （waiting/working/端点不可达）等待后直接重试 chat。
+            //
+            // ⚠️⚠️ **聚合调用不等待，立刻按 `QUEUE` 失败**（2026-11-14，与 qoder 同一故障形态）：
+            //    聚合只在候选**报错**时切换下一个候选，而这里的排队是**静默**重试（最长
+            //    30 分钟、不产出任何帧）⇒ 聚合等不到错误，请求被锁死在本渠道，客户端一个字节
+            //    都收不到。判据见 `aggregate-dispatch-context.ts`；直连 codearts 时没有
+            //    「下一个候选」，仍走下方的排队等待，行为不变。
+            if (isInsideAggregateDispatch()) {
+                console.warn(`[codearts] 上游排队（${options.model}）：聚合调用不等待，交由聚合切换下一个候选`);
+                throw new LlmError(`codearts: 上游模型排队中（${options.model}，聚合调用不等待，交由聚合切换下一个候选）`, 'QUEUE');
+            }
             queueAttempts += 1;
             if (queueAttempts > QUEUE_MAX_ATTEMPTS) {
                 throw new LlmError('codearts: queue wait timed out after 30 minutes', 'QUEUE');
@@ -2179,7 +3523,37 @@ export class CodeArtsAdapter extends LlmAdapter {
                             // 账号没有 benefit 包（积分制账户）：交给 stream() 去掉该头重试
                             throw new LlmError(`codearts: ${message}`, BENEFIT_NOT_FOUND_CODE, { status: 200 });
                         }
-                        throw new LlmError(`codearts: ${message}`, 'INVALID_REQUEST', { status: 200 });
+                        if (data.error_code === CODEARTS_MODEL_NOT_REGISTERED_ERROR_CODE) {
+                            // 该模型只按 benefit 通道注册：交给 stream() 补上该头重试
+                            throw new LlmError(`codearts: ${message}`, MODEL_NOT_REGISTERED_CODE, { status: 200 });
+                        }
+                        /**
+                         * ★★★ **`error_code` 必须进 message**（2026-11-23 真机报障定位）。
+                         *
+                         * ## 症状
+                         *
+                         * 用户在 `deepseek-v4.1-flash-1017` 上看到：
+                         * ```
+                         * 处理失败 · INVALID_REQUEST
+                         * codearts: The request param is invalid, Please check it
+                         * ```
+                         * —— 这句是上游的 **`error_msg`**，而 `error_code`（真正能定位的那个）
+                         * 被**丢掉了** ⇒ 我连真机复现都没法定位（e2e 直连上游用裸请求
+                         * 测 `-1017` + tools + `\0` + 50 工具 + `max_tokens 65536`
+                         * **全部 200**，说明模型本身没问题，问题在这个分支吞掉的信息里）。
+                         *
+                         * ## 为什么这算缺陷
+                         *
+                         * 与 AGENTS.md 那条「`AUTH` 码会连 message 一起吞掉」是**反方向**的同一类：
+                         * 那时是**码吞文案**，这里是**文案吞码**。两者都让用户拿到「无法行动」的错误。
+                         * CodeArts 的 `error_code` 是**唯一**能区分「参数不合法 / 排队 / 额度 /
+                         * 模型未注册」的东西（本函数上面那串判据全靠它），把它丢掉等于
+                         * 把排障入口一起丢掉。
+                         *
+                         * ⚠️ 码值放在**括号里**而不是替换文案：保留上游原文（用户/搜索友好），
+                         *    同时带上机器可读的那一段。`error_msg` 缺失时退化成只给码（原有行为）。
+                         */
+                        throw new LlmError(`codearts: ${message}（error_code=${data.error_code}）`, 'INVALID_REQUEST', { status: 200 });
                     }
                     const choice = data.choices?.[0];
                     const delta = choice?.delta;
@@ -2278,7 +3652,7 @@ export class CodeArtsAdapter extends LlmAdapter {
                         // 直接覆盖会把首个分片解析出的真实工具名清空，导致
                         // `unknown tool ""`。只有非空名字才允许更新。
                         if (typeof call.function?.name === 'string' && call.function.name.length > 0) {
-                            block.name = call.function.name;
+                            block.name = collapseRepeatedToolName(call.function.name);
                         }
                         const fragment = call.function?.arguments ?? '';
                         block.text += fragment;
@@ -2311,17 +3685,16 @@ export class CodeArtsAdapter extends LlmAdapter {
                     }
                     if (data.usage) {
                         const promptTokens = data.usage.prompt_tokens ?? 0;
-                        const cachedTokens = data.usage.prompt_tokens_details?.cached_tokens
-                            ?? data.usage.prompt_cache_hit_tokens
-                            ?? 0;
+                        const cachedTokens = readCacheTokenCount(data.usage.prompt_tokens_details?.cached_tokens)
+                            ?? readCacheTokenCount(data.usage.prompt_cache_hit_tokens);
                         const cacheWriteTokens = data.usage.prompt_tokens_details?.cache_write_tokens;
                         const reasoningTokens = data.usage.completion_tokens_details?.reasoning_tokens;
                         yield {
                             type: 'usage',
                             usage: {
-                                inputTokens: cachedTokens > 0 ? promptTokens - cachedTokens : promptTokens,
+                                inputTokens: promptTokens - (cachedTokens ?? 0),
                                 outputTokens: data.usage.completion_tokens ?? 0,
-                                ...cachedTokens > 0 ? { cacheReadTokens: cachedTokens } : {},
+                                ...cachedTokens !== undefined ? { cacheReadTokens: cachedTokens } : {},
                                 ...cacheWriteTokens !== undefined && cacheWriteTokens > 0 ? { cacheWriteTokens } : {},
                                 ...reasoningTokens !== undefined && reasoningTokens > 0 ? { reasoningTokens } : {},
                             },

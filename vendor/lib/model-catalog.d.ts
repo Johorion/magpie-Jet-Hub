@@ -37,7 +37,21 @@
  * - 兜底表长什么样 —— 各家私有（`loadCatalog` 内部自己选）。
  */
 import type { LlmModelInfo, LlmResolvedModelInfo } from '@deepseek-ai/dsh-llm';
+import type { ModelPromotionBadgeValue } from './model-promotions.js';
 import { type AccountPool } from './account-pool.js';
+/**
+ * `listModels` 实际返回的模型信息：宿主契约 + **附加的 `contextWindow`**。
+ *
+ * ⚠️ 宿主 `LlmModelInfo` 没有该字段（窗口只在 `resolveModel` 的 `context` 里）。
+ * ⚠️⚠️ **不能只靠它给网关供数**：宿主 `LlmRuntime.listModels()` 会按白名单
+ * 重建对象（只留 provider/id/name/description/inputModalities），这个附加字段
+ * 到网关时已经被剥掉。网关的 `/v1/models` 实际走 `resolveModelInfo().context`
+ * （见 `openai-gateway/models.ts` 的 `collectGatewayModelDetails`）。
+ * 此处保留是给**直接消费适配器 `listModels`** 的调用方与将来宿主扩展契约用。
+ */
+export interface CatalogModelInfo extends LlmModelInfo {
+    readonly contextWindow?: number;
+}
 /**
  * 各家的**中间结构** —— 只承载「DSH 契约需要什么」，不承载私有信息。
  *
@@ -93,6 +107,24 @@ export interface CatalogEntry {
     readonly reasoning?: LlmResolvedModelInfo['reasoning'];
     /** 是否免费（供 Jet Hub 模型列表分组）。 */
     readonly isFree?: boolean;
+    /**
+     * 模型选择器里名字旁边的那枚**徽标**（issue #101：上游活动信息）。
+     *
+     * ⚠️ 形状是宿主 `LlmModelInfo.badge`（`{ text, tone }`）。本仓**刻意不**从
+     * `@deepseek-ai/dsh-llm` 导入那个类型名：peer 下界 `^0.1.2-rc.1` 里它还不存在
+     * （0.2.2 才加），导入会让下界编译不过。类型见
+     * `src/model-promotions.ts` 的 `ModelPromotionBadgeValue`（逐字同形）。
+     *
+     * ⚠️ **省略即不声明**（与 inputModalities 同一个三态约定）：宿主
+     * `LlmRuntime.listModels` 判 `badge === void 0`，而 `buildModelCatalog` 的
+     * 白名单同样只在 `!== undefined` 时写出该键 —— 写 `badge: undefined` 不报错，
+     * 但会把「没有活动」与「有活动」在快照比对里混成两件事，故骨架**不写空值**。
+     *
+     * ⚠️ **只有 `listModels` 这条路**：宿主的 `resolveModelInfo`（exact-route）
+     * 契约上就**不带** badge（宿主类型注释原文「exact-route resolution omits it」），
+     * 所以骨架的 `resolveModel` 不搬这个字段，别「顺手补齐」。
+     */
+    readonly badge?: ModelPromotionBadgeValue;
 }
 export interface ModelCatalogDeps {
     readonly accountPool?: AccountPool;
@@ -101,6 +133,8 @@ export interface ModelCatalogConfig {
     readonly product: {
         readonly id: string;
     };
+    /** Disable the display-only disk cache when entries omit request-routing data. */
+    readonly diskCache?: boolean;
     /**
      * **目录里没有该 id** 时 `resolveModel` 该报什么模态。
      *
@@ -153,12 +187,14 @@ export interface ModelCatalogConfig {
      * |---|---|---|
      * | `cline` | **仍声明 5 档** | 档位来自**产品配置**（远端不下发），与具体模型无关 ⇒ 对未知模型同样给 |
      * | `codearts` | **仍声明 2 档**（关闭/开启，**强度序**） | 本网关唯一生效的思考控制是顶层 `thinking.type`，与模型无关 |
+     * | `magicrew` / `magicrewintl` | **仍声明 2 档** | 默认开思考且 `reasoning_effort: 'none'` 是唯一真开关 ⇒ 不声明就没有关掉的入口 |
+     * | `loomy` | **仍声明 5 档** | 档位是**产品级**事实（全部 chat 模型逐字相同，2026-11-06 复核 9 个）⇒ 不声明会让持久化档位把整轮硬抛（真报障：`DeepSeek-V4.1-Flash` 上架、兜底表未同步 ⇒ `UNSUPPORTED_REASONING_EFFORT` 零 token 失败 + 压缩静默失效） |
      * | 其余 | 不声明 | 档位来自**该模型的**远端配置，未知模型无从得知 |
      *
      * ⚠️ **不提供本回调 ⇒ 未知模型不声明 reasoning**（这是多数家的正确行为：
      * 档位是「该模型的能力」，未知模型不该臆造）。
-     * ⚠️ 反之若把 cline/codearts 也改成「不声明」，用户在**手填模型 id** 时会
-     * 失去思考档位选择器（它们的档位本就与模型无关）。
+     * ⚠️ 反之若把上述四家也改成「不声明」，用户在**手填模型 id** 时会
+     * 失去思考档位选择器（它们的档位本就与模型无关，或与档位选择器强绑定）。
      */
     unknownModelReasoning?(): LlmResolvedModelInfo['reasoning'];
     /**
@@ -445,6 +481,28 @@ export interface ModelCatalog {
      * @returns 无；失败由实现自己消化（后台刷新没有调用方可通知）
      */
     refresh?(): Promise<void>;
+    /**
+     * ★ **把「已确认完整」的目录写入磁盘缓存**（2026-11-20，SWR 的写盘那一半）。
+     *
+     * ## ⚠️ 为什么由**适配器**调，而不是骨架自己写盘
+     *
+     * 落盘必须以 `complete === true` 为前提（残缺目录落盘会被固化 ⇒ 下次启动
+     * 读到它，缺失的模型**永久消失**，见 `model-catalog-cache.ts` 模块头）。
+     *
+     * 而 `complete` 只有各适配器知道 —— 它来自 `RemoteCatalogGate.run()` 的返回值
+     *（`{ got, complete }`），骨架拿到的 `loadCatalog()` 只有 `CatalogEntry[]`。
+     *
+     * ⇒ 骨架提供本方法，适配器在**它自己的** `complete === true` 分支里调一次。
+     *
+     * ## ⚠️ 为什么是**可选**成员
+     *
+     * 与 `refresh?()` 同因：`createModelCatalog` 有 12 家在用，加必选会打破所有实现
+     *（本仓库铁律）。可选成员「实现了就生效、没实现就跳过」。
+     *
+     * ⚠️ **不调它的后果只是少了加速**（下次启动仍要拉网络），**不是缺陷**。
+     * 故各适配器可以逐步接入，未接入的家行为与加缓存前**逐字相同**。
+     */
+    rememberForDisk?(entries: readonly CatalogEntry[]): void;
 }
 export declare function createModelCatalog(deps: ModelCatalogDeps, config: ModelCatalogConfig): ModelCatalog;
 /**

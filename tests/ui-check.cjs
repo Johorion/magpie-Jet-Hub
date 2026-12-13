@@ -1,6 +1,11 @@
 // UI 自检：CDP 打开 magpie 窗口 → 点侧栏 Jet Hub 页 → 连进页面 iframe（OOPIF）逐标签截图 + DOM 断言。
 //
-//   node tests/ui-check.cjs [key] [outDir]
+//   MAGPIE_WEB_KEY=<key> node tests/ui-check.cjs [outDir]
+//   node tests/ui-check.cjs <key> [outDir]        ← 也认位置参数
+//
+// ⚠️ key **不写默认值**：magpie 的 web 登录 key 是这台机器的凭据，写进仓库
+// 等于公开（2026-10-28 实测过一次）。所以只从
+// 环境变量 `MAGPIE_WEB_KEY` 或位置参数取，两者都没有就报错退出。
 //
 // 页面是 sandbox="allow-scripts"（无 allow-same-origin）⇒ opaque origin ⇒ 独立进程。
 // 所以不能从主文档读它的 DOM，也不在主 target 的 execution context 里。
@@ -12,8 +17,17 @@ const path = require('node:path')
 
 const EDGE = process.env.EDGE_PATH || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'
 const PORT = 9379
-const KEY = process.argv[2] || '41e0772d0d4af2b38f0f13750dde7775'
-const OUT_DIR = process.argv[3] || path.join(process.env.TEMP || '/tmp', 'jethub-ui')
+
+/** 位置参数可能是 key（旧用法）或 outDir（新用法），按「像不像 32 位 hex」分流。 */
+const argv2 = process.argv[2]
+const keyFromArgv = typeof argv2 === 'string' && /^[0-9a-f]{16,}$/i.test(argv2) ? argv2 : undefined
+const KEY = keyFromArgv || process.env.MAGPIE_WEB_KEY
+if (!KEY) {
+  console.error('缺少 magpie web 登录 key：设 MAGPIE_WEB_KEY=<key>，或把它作为第一个参数传入。')
+  console.error('  key 在启动 web 实例时打印：● magpie web on http://127.0.0.1:3456/?k=<key>')
+  process.exit(2)
+}
+const OUT_DIR = (keyFromArgv ? process.argv[3] : argv2) || path.join(process.env.TEMP || '/tmp', 'jethub-ui')
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const getJson = async (p) => (await fetch(`http://127.0.0.1:${PORT}${p}`)).json()
@@ -109,12 +123,15 @@ function makeClient(wsUrl, problems) {
     console.log('  截图', path.basename(p), fs.statSync(p).size, 'bytes')
   }
 
-  const tabs = ['start', 'models', 'usage', 'providers', 'settings', 'console']
+  // 侧栏页只有三个标签：模型目录 / 用量 / 供应商列表都交给 magpie 自己的页面了
+  const tabs = ['start', 'console', 'settings']
   const report = []
+  // 每个标签都必须真的点到；少一个说明 HTML 与这里的清单走偏了
+
   for (const name of tabs) {
     const r = await evalIn(`(()=>{const b=[...document.querySelectorAll('#tabs button')].find(x=>x.dataset.tab==='${name}');if(!b)return 'no tab ${name}';b.click();return 'ok'})()`)
     if (r !== 'ok') throw new Error(r)
-    await sleep(name === 'usage' ? 2500 : name === 'console' ? 6000 : 900)
+    await sleep(name === 'console' ? 6000 : 1200)
     await shot(name)
     const probe = await evalIn(`(()=>{
       const p=document.querySelector('.panel:not([hidden])');
@@ -123,11 +140,7 @@ function makeClient(wsUrl, problems) {
         panelTitle: p?(p.querySelector('h2')?.textContent||''):'NO PANEL',
         state:document.querySelector('#state')?.textContent,
         count:document.querySelector('#count')?.textContent,
-        groups:document.querySelectorAll('#groups details').length,
-        chips:document.querySelectorAll('.mid').length,
-        tiles:[...document.querySelectorAll('.tile')].map(t=>(t.querySelector('.k')?.textContent||'')+'='+(t.querySelector('.v')?.textContent||'')),
-        rows:document.querySelectorAll('#ubody tr').length,
-        provs:document.querySelectorAll('.prov').length,
+        tabs:document.querySelectorAll('#tabs button').length,
         snippetLen:(document.querySelector('#snippet')?.textContent||'').length,
         bodyH:Math.round(document.body.getBoundingClientRect().height),
         // 控制台标签必须显示快照里的真实端口，不能是写死的 18500
@@ -142,9 +155,17 @@ function makeClient(wsUrl, problems) {
   console.log(problems.length ? '--- 页面问题 ---' : '页面无 JS 报错')
   for (const p of [...new Set(problems)]) console.log('  ' + p)
 
+  // 标签点下去必须切到它自己的面板（走偏了在真浏览器里也能抓到）
   const bad = report.filter((r) => r.panelTitle === 'NO PANEL' || !r.state)
+  const wantTitle = { start: '接入点', console: '完整控制台', settings: '这个页面的选项' }
+  for (const r of report) {
+    if (r.panelTitle !== wantTitle[r.tab]) {
+      console.log(`⚠ 标签 ${r.tab} 显示的是「${r.panelTitle}」，不是「${wantTitle[r.tab]}」`)
+      bad.push({ tab: r.tab + '-panel' })
+    }
+  }
   if (bad.length) console.log('⚠ 有标签未正常渲染:', bad.map((b) => b.tab).join(','))
-  else console.log('✓ 六个标签均渲染正常')
+  else console.log('✓ 三个标签均渲染正常')
 
   // 控制台地址必须是快照里的真实端口（写死 18500 就会连到别的实例上）
   const con = report.find((r) => r.tab === 'console')

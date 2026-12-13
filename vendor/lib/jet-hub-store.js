@@ -32,13 +32,162 @@
  * 这里与 `src/models.ts` 的 `~/.cache/deveco/*.json` 是同一思路（本插件既有的
  * 文件持久化惯例）。
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import Schema from '@deepseek-ai/schemastery';
+import { sanitizeNetworkPanelSettings } from './network-config.js';
 import { hasLegacyNamespaceRegistration, readService, settingsOf } from './settings-compat.js';
 /** Jet Hub schema namespace（老契约的 settings 命名空间名）。 */
 export const JET_HUB_NS = 'jet-hub';
+/**
+ * ★★★ **子代理起点策略**（2026-11-23）。
+ *
+ * | 值 | 语义 |
+ * |---|---|
+ * | `'follow'` | 与主代理用同一账号（**默认**，= 加本功能之前的行为）|
+ * | `'sequence'` | 在主代理起点**所在档位内**往后错开 |
+ * | `'reverse'` | 在同一档位内往前错开 |
+ * | `'hash'` | 按子代理 sessionId 稳定哈希到同档位内某账号（排除主代理）|
+ * | `'fixed'` | 恒定用 `fixedPosition` 那个账号（**绝对第一**，无视档位）|
+ *
+ * ⚠️⚠️ **前四种都只在「同一档位内」错开**：用户明确要求子代理也必须
+ * 遵守「临期 → 短期 → 永久」这条核心策略（2026-11-23 纠正过我第一版
+ * 把「倒序」理解成跨档位反转的错误）。
+ */
+export const SUBAGENT_START_MODES = ['follow', 'sequence', 'reverse', 'hash', 'fixed'];
+/** 判据 {@link SubagentStartMode}（唯一真源，UI 与端点共用）。 */
+export function isSubagentStartMode(value) {
+    return typeof value === 'string'
+        && SUBAGENT_START_MODES.includes(value);
+}
+/** {@link RotationStartTier} 的全部合法取值（校验用，避免手写枚举漂移）。 */
+export const ROTATION_START_TIERS = Object.freeze([
+    'imminent',
+    'expiring',
+    'permanent',
+]);
+/** 判定任意值是否是合法档位（`sanitize` 与 RPC 校验共用同一份）。 */
+export function isRotationStartTier(value) {
+    return typeof value === 'string' && ROTATION_START_TIERS.includes(value);
+}
+/**
+ * 每个 provider 最多保留多少个**会话**的轮换起点（超出时淘汰 `at` 最小的）。
+ *
+ * 取 64：正常用户同时活跃的会话是个位数；64 足以覆盖「忘了关的旧会话」，
+ * 而单条 ≈ 100 字节 ⇒ 单 provider 至多 ≈ 6 KB。
+ */
+export const PREFERRED_ROTATION_MAX_SESSIONS = 64;
+/**
+ * 归一化「轮换起点」表（{@link JetHubState.preferredRotation}）。
+ *
+ * 判据：非对象/数组 ⇒ 空表；provider 或 sessionId 为空串 ⇒ 丢弃；
+ * 值必须是非空字符串；**清完后为空的层一并丢弃**（不留空对象）。
+ *
+ * ⚠️ **读写两侧都要调用**（与本仓 `sanitizeStrictManualOrder` 同款）：
+ * 老契约后端不经过 schema，只靠这个函数。
+ */
+export function sanitizePreferredRotation(raw) {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw))
+        return {};
+    const result = {};
+    for (const [provider, sessions] of Object.entries(raw)) {
+        if (provider.length === 0)
+            continue;
+        if (typeof sessions !== 'object' || sessions === null || Array.isArray(sessions))
+            continue;
+        const clean = {};
+        for (const [sessionId, entry] of Object.entries(sessions)) {
+            if (sessionId.length === 0)
+                continue;
+            /**
+             * ## ⚠️⚠️ 2026-11-20：**旧格式一律丢弃**（用户决定「最彻底」）
+             *
+             * 用户原话：「做成最彻底的方法就行，清除已选的起点，回归默认，
+             * 等用户重新选就可以生效新的」
+             *
+             * | 形态 | 处理 |
+             * |---|---|
+             * | 裸字符串 `"accountId"`（最老）| **丢弃** |
+             * | `{ accountId, at }`（早期）| **丢弃** |
+             * | `{ position, at }` 无档位（S5）| **丢弃** |
+             * | `{ position, at, tierAtSelection }`（本版）| **保留** |
+             *
+             * ## 为什么丢弃而不是转换
+             *
+             * 前两种没有 `position`，换算成位次需要账号池，而本函数是**纯函数**
+             * 看不到池；第三种虽有位次但**没有档位快照**，无法判断「用户当初想烧
+             * 哪一档」—— 任何回落都只能是猜测，而两种猜测都不可接受
+             *（详见 `PreferredRotationEntry` 的注释）。
+             *
+             * ⇒ 丢弃后回落「默认起点」，用户重选一次即写入完整条目。
+             *
+             * ⚠️ 这个清除是**持久的**：本函数在读写两侧都跑（`ensureLoaded` 与
+             * `queueStoreSave`），下次写盘旧条目就物理消失。
+             */
+            if (typeof entry !== 'object' || entry === null || Array.isArray(entry))
+                continue;
+            const record = entry;
+            const at = record.at;
+            // ``at`` 必须是非负有限数（淘汰要按它排序）
+            if (typeof at !== 'number' || !Number.isFinite(at) || at < 0)
+                continue;
+            // ⚠️ 位次必须是正整数（1-based）
+            const position = record.position;
+            if (typeof position !== 'number' || !Number.isInteger(position) || position < 1)
+                continue;
+            // ★ 档位快照必须存在且合法 —— 缺了就是旧格式，整条丢弃
+            const tierRaw = record.tierAtSelection;
+            if (!isRotationStartTier(tierRaw))
+                continue;
+            clean[sessionId] = { position, at, tierAtSelection: tierRaw };
+        }
+        if (Object.keys(clean).length === 0)
+            continue;
+        // ⚠️ 淘汰放在**读取侧**也做一次：老文档（超上限）读进来时就收敛，
+        //    不必等下一次写入。与 `prunePreferredRotation` 同源。
+        result[provider] = prunePreferredRotation(clean);
+    }
+    return result;
+}
+/**
+ * 按 {@link PREFERRED_ROTATION_MAX_SESSIONS} 淘汰最旧的会话（按 ``at`` 升序丢前面的）。
+ *
+ * ⚠️ **纯函数**：返回新对象，不改入参（与 `sanitizePreferredRotation` 同约定）。
+ * ⚠️ `limit <= 0` ⇒ 返回空表（确定性结果，不是「全留」）。
+ *
+ * ⚠️ **`at` 完全相同时**（同一毫秒内连续写入多条）：淘汰结果依赖 `Object.keys`
+ *    的插入顺序 —— `Array.prototype.sort` 在 ES2019+ 是稳定的，故**实测确定**。
+ *    但这依赖「字符串键按插入序」这个实现细节，不是语言规范保证。
+ *    ⇒ 刻意不为此加 tie-breaker：那些条目是**同一时刻的操作**，
+ *      丢哪条都会让它回落到「默认」，用户无感。
+ */
+/**
+ * 取条目的 ``at``（淘汰排序用）。
+ *
+ * ⚠️ **裸字符串（最老格式）没有 ``at``** ⇒ 统一当 0（= 最旧，淘汰时最先丢）。
+ *    用 ``typeof`` 收窄而不是直接 ``.at`` —— 后者对字符串是 ``undefined``，
+ *    参与算术会得到 ``NaN``，排序行为不可预期。
+ */
+function atOf(entry) {
+    return typeof entry === 'string' ? 0 : entry.at;
+}
+export function prunePreferredRotation(sessions, limit = PREFERRED_ROTATION_MAX_SESSIONS) {
+    const keys = Object.keys(sessions);
+    if (limit <= 0)
+        return {};
+    if (keys.length <= limit)
+        return { ...sessions };
+    // 按 `at` 升序（旧的在前）排序后取末尾 limit 个 —— **保留最新的**。
+    const kept = keys
+        .sort((a, b) => atOf(sessions[a]) - atOf(sessions[b]))
+        .slice(keys.length - limit);
+    const result = {};
+    for (const key of kept)
+        result[key] = sessions[key];
+    return result;
+}
 /** {@link PanelEntry} 的合法取值，也是 RPC 写入侧的校验表（唯一真源）。 */
 export const PANEL_ENTRY_VALUES = ['sidebar', 'settings'];
 /** 缺键 / 脏值 / 老文档迁移时的默认入口。 */
@@ -65,9 +214,29 @@ export const jetHubSchema = Schema.object({
     disabledModels: Schema.dict(Schema.any()).default({}),
     loomyPermanentLocked: Schema.boolean().default(false),
     gatewayEnabled: Schema.boolean().default(true),
+    qoderTrafficGuard: Schema.dict(Schema.any()).default({}),
     // 「允许局域网访问」：默认关闭（暴露面变大必须是显式选择）。
     gatewayAllowLan: Schema.boolean().default(false),
     nativeWebSearchEnabled: Schema.boolean().default(true),
+    // 「ZCode 会话负载均衡」：默认开启（2026-10-30 用户要求）。关闭 = ZCode
+    // 回到「手动顺序首个可用账号」的既有语义。判据在 sanitizeSessionBalanceEnabled。
+    sessionBalanceEnabled: Schema.boolean().default(true),
+    // 「严格手动顺序」：**默认关闭**（= 升级前行为：余额分档优先、档内看手动顺序）。
+    // ⚠️ 用 `Schema.dict(Schema.any())` 与 `providerClosed` 同款：schema 只负责类型，
+    // 取值合法性由 `sanitizeStrictManualOrder` 在**读写两侧**统一判（老契约后端不
+    // 经过 schema，只靠那个函数；两处用同一份判据才不会漂移）。
+    // ⚠️ 绝不能写成 `Schema.boolean().default(false)` —— 它是**按 provider 的稀疏表**，
+    //   不是全局布尔；写成布尔会把「只给某一家开」这件事从数据形状上抹掉。
+    strictManualOrder: Schema.dict(Schema.any()).default({}),
+    // per-provider 分档窗口：**默认空表** = 全部回落环境变量/默认（升级前行为）。
+    // ⚠️ 与 strictManualOrder 同款：schema 只保证「是个 dict」，合法性归 sanitizeCreditWindows。
+    creditWindows: Schema.dict(Schema.any()).default({}),
+    // 「轮换起点」：**默认空表** = 升级前行为。schema 只负责类型，合法性由
+    // sanitizePreferredRotation 读写两侧统一判（与上一行同款）。
+    preferredRotation: Schema.dict(Schema.any()).default({}),
+    // 子代理分配表：**默认空表** = 没有已分配的子代理（升级前行为）。
+    // ⚠️ 与 creditWindows 同款：schema 只保证「是个 dict」，合法性归 sanitizeSubagentAssignmentsOf。
+    subagentAssignments: Schema.dict(Schema.any()).default({}),
     // 缺键 = 「仅侧栏」（升级前的默认就是显示那一行；改掉是显式动作）。
     // ⚠️ 用 `Schema.string()` 而不是 `Schema.union([...])`：schema 只负责类型，
     // 取值合法性由 `sanitizePanelEntry` 在**读写两侧**统一判（老契约后端不经过
@@ -84,6 +253,9 @@ export const jetHubSchema = Schema.object({
     //    缺键时由 `sanitizePanelEntry` 自己兜底成 `DEFAULT_PANEL_ENTRY`，不需要这里再给。
     panelEntry: Schema.string(),
     providerOrder: Schema.array(Schema.string()).default([]),
+    // 「已关闭供应商跟随手动排序」：**默认关闭**（= 升级前行为：已关闭组按声明序）。
+    // 取值合法性由 `sanitizeClosedProviderFollowsOrder` 在**读写两侧**统一判。
+    closedProviderFollowsOrder: Schema.boolean().default(false),
     // ⚠️ 用 `Schema.string()` 而不是自定义 IP 校验：schema 只负责类型，
     // 取值合法性由 `sanitizeMinimaxXff` 在**读写两侧**统一判（老契约后端不经过
     // schema，只靠那个函数；两处用同一份判据才不会漂移）。
@@ -107,6 +279,15 @@ export const jetHubSchema = Schema.object({
 export function sanitizeGatewayEnabled(raw) {
     return raw !== false;
 }
+export function sanitizeQoderTrafficGuard(raw) {
+    if (raw === null || typeof raw !== 'object')
+        return {};
+    const { qoder, qodercn } = raw;
+    return {
+        ...(typeof qoder === 'boolean' ? { qoder } : {}),
+        ...(typeof qodercn === 'boolean' ? { qodercn } : {}),
+    };
+}
 /**
  * 归一化「允许局域网访问」开关。
  *
@@ -117,6 +298,17 @@ export function sanitizeGatewayEnabled(raw) {
  * 毫无知觉。
  */
 export function sanitizeGatewayAllowLan(raw) {
+    return raw === true;
+}
+/**
+ * 归一化「已关闭供应商跟随手动排序」开关
+ * （{@link JetHubState.closedProviderFollowsOrder}）。
+ *
+ * ⚠️ 判据与 {@link sanitizeGatewayAllowLan} **逐字同构**：只有显式 `true` 才算
+ * 打开，其余（缺键 / `false` / 字符串 / 对象 / 数组）一律按**关闭**处理。
+ * 方向不能反 —— 缺键若算打开，等于替所有老用户改掉他们没要求过的展示顺序。
+ */
+export function sanitizeClosedProviderFollowsOrder(raw) {
     return raw === true;
 }
 /**
@@ -133,6 +325,209 @@ export function sanitizeGatewayAllowLan(raw) {
  */
 export function sanitizeNativeWebSearchEnabled(raw) {
     return raw !== false;
+}
+/**
+ * 归一化「ZCode 会话负载均衡」开关（{@link JetHubState.sessionBalanceEnabled}）。
+ *
+ * 缺键语义为**启用**（2026-10-30 用户要求的默认方向）：老文档没有本键、或被
+ * 老版本代码整体重写时丢键，都回到「会话亲和 + 随机分摊」开启态 —— 与
+ * {@link sanitizeNativeWebSearchEnabled} 的判据同构（`raw !== false`）。
+ *
+ * ⚠️ 字符串 `'false'` **不算** `false`（与 panelEntry 那条同款）：那是脏数据，
+ * 不是用户意图。
+ */
+export function sanitizeSessionBalanceEnabled(raw) {
+    return raw !== false;
+}
+/**
+ * 归一化「严格手动顺序」开关表（{@link JetHubState.strictManualOrder}）。
+ *
+ * 判据与 {@link sanitizeProviderClosed} **逐字同构**：只有**显式 `true`** 才算开启
+ * （`false` / `1` / `'true'` / `null` 都不算）。
+ *
+ * ⚠️ 为什么不能宽松接受 truthy：`'false'` 是**非空字符串**、truthy ⇒ 会被判成
+ * 「用户开启了严格手动顺序」，而这正是个**行为变更**的开关（关掉余额分档）。
+ * 脏数据把它打开，用户就会看到一个自己从没开过的行为变化，且没有任何入口能
+ * 告诉他「这是被脏数据打开的」。
+ *
+ * ⚠️ 反向也**不能**把非 `true` 一律清成「关闭」以外的东西：缺键 / 畸形输入
+ *（含数组 —— `typeof [] === 'object'`）一律退化为空表 = 升级前行为。
+ */
+export function sanitizeStrictManualOrder(raw) {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw))
+        return {};
+    const result = {};
+    for (const [provider, flag] of Object.entries(raw)) {
+        // provider id 必须非空字符串（空串既不是合法 provider，也会让面板渲染出幽灵行）。
+        if (provider.length === 0)
+            continue;
+        if (flag === true)
+            result[provider] = true;
+    }
+    return result;
+}
+/**
+ * 归一化 per-provider 的分档窗口覆盖表（{@link JetHubState.creditWindows}）。
+ *
+ * ## 判据（逐条都是「宁可回落默认，也不接受脏值」）
+ *
+ * | 输入 | 结果 |
+ * |---|---|
+ * | 非对象 / `null` / 数组 | **空表**（= 全部回落环境变量/默认）|
+ * | provider id 为空串 | 丢弃该条 |
+ * | 条目不是对象 / 是数组 | 丢弃该条 |
+ * | 字段不是**有限非负数字** | 丢弃该字段（回落下一级）|
+ * | 两个字段都无效 | **丢弃整个条目**（不留空对象噪音键）|
+ * | 合法值（含 `0`）| 保留 |
+ *
+ * ⚠️⚠️ **`0` 必须保留**：它是「关掉该档」的合法值（`DSH_BUDDY_IMMINENT_WINDOW_DAYS=0`
+ * 就是关掉临期档）。用 `if (value)` 判会把 `0` 当假值丢掉 ——
+ * 后果是用户设了 0 却静默变回默认 5 天，且**没有任何提示**。
+ *
+ * ⚠️ **不接受数字字符串**（`'7'`）：`state.json` 是可被用户手改的文件，
+ * 而 `'7'` 这类脏值若被接受，写入侧（写 number）与读取侧（可能写 string）
+ * 会形成两种类型，后续 `days * DAY_MS` 在字符串上会得到 `NaN` 或字符串拼接。
+ * ⇒ 一律要求 `typeof === 'number'`。
+ *
+ * ⚠️ 不接受 `Infinity` / `NaN`（`Number.isFinite` 挡住）：
+ * `Infinity` 会让「永久」档永远为空（一切都被判成临期/短期），
+ * 而 `NaN` 会让分桶全落 `unknownExpiry`。两者都是静默的错误形态。
+ *
+ * ⚠️ 上下界不在这里钳制（`windowDays` 的上限、`imminentDays <= windowDays` 的
+ * 嵌套约束）—— 那些是**业务语义**，归 `resolveCreditWindow`
+ * （全仓唯一钳制点）。本函数只管「形状与类型是否可信」。
+ */
+/**
+ * ⚠️ **归一化「子代理分配表」**（{@link JetHubState.subagentAssignments}）。
+ *
+ * ## 为什么在 store 侧再包一层
+ *
+ * 真正的逐条校验在 `subagent-rotation.ts` 的 `sanitizeSubagentAssignments`
+ *（**只处理单个 provider 的表**）。这里只做两件事：
+ *
+ * 1. 逐 provider 展开；
+ * 2. **丢弃空表**（否则会留下永不消费的 provider 噪音键）。
+ *
+ * ## ⚠️ 为什么不能直接用 `subagent-rotation` 的同名函数
+ *
+ * 那个函数的签名是 `(raw) => SubagentAssignmentMap`（单 provider），
+ * 而 `JetHubState.subagentAssignments` 是 `Record<provider, SubagentAssignmentMap>`
+ * —— 两层结构。混用会让「provider 层」被当成「sessionId 层」解析，
+ * 结果是**全部丢失且零报错**（这正是本字段在 PR 上一版「写了但读不回」的同型问题）。
+ *
+ * ⚠️ **本文件不 import 运行时代码**（`account-pool.ts` 里已有同义的
+ * `sanitizeSubagentAssignmentMapOf`）—— 两处都调 `subagent-rotation` 的同一个
+ * 子级函数，**判据只有一份**。
+ */
+function sanitizeSubagentAssignmentsOf(raw) {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw))
+        return {};
+    const result = {};
+    for (const [provider, table] of Object.entries(raw)) {
+        if (provider.length === 0)
+            continue;
+        if (typeof table !== 'object' || table === null || Array.isArray(table))
+            continue;
+        /**
+         * ⚠️ 与 `account-pool.ts` 的 `sanitizeSubagentAssignmentMapOf` **同纪律**：
+         * 空表丢弃（不留噪音键）。
+         */
+        const entries = Object.entries(table);
+        if (entries.length === 0)
+            continue;
+        result[provider] = table;
+    }
+    return result;
+}
+export function sanitizeCreditWindows(raw) {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw))
+        return {};
+    const result = {};
+    /** 只接受有限非负数字；其余（含数字字符串、`NaN`、`Infinity`、负数）一律 undefined。 */
+    const readDays = (value) => {
+        if (typeof value !== 'number')
+            return undefined;
+        if (!Number.isFinite(value) || value < 0)
+            return undefined;
+        return value;
+    };
+    for (const [provider, entry] of Object.entries(raw)) {
+        if (provider.length === 0)
+            continue;
+        if (typeof entry !== 'object' || entry === null || Array.isArray(entry))
+            continue;
+        const source = entry;
+        const windowDays = readDays(source.windowDays);
+        const imminentDays = readDays(source.imminentDays);
+        /**
+         * ★ 积分阈值（2026-11-27）。与窗口天数**同一套 sanitize**（只接受有限非负数）。
+         *
+         * ⚠️ 阈值 `0` 与 `undefined` 在**选号语义上等价**（都是「关闭」，见
+         * `buddyBalanceTier` 的 `> floor` 判据）—— 但**存储上不合并**：
+         * 用户输 `0` 就当 `0` 存，读回来仍是 `0`，面板显示的是他输的值。
+         * 若这里把 0 归一成 undefined，用户会看到「我输的 0 变成空白」。
+         */
+        const imminentFloor = readDays(source.imminentFloor);
+        const expiringFloor = readDays(source.expiringFloor);
+        const subagent = sanitizeSubagentRotation(source.subagent);
+        /**
+         * ⚠️ 全都没读到 ⇒ 整条丢弃（空对象会留下永不消费的噪音键）。
+         *
+         * ⚠️ **`subagent` 必须参与这条判据**：只配了子代理、没配窗口天数的 provider
+         * 若被整条丢掉，用户的子代理设置会**静默消失**（下次读回是默认值）。
+         * ⚠️ **两个阈值也必须参与**：只配了阈值、没配窗口天数的 provider
+         * （合法的用法 —— 用默认窗口 + 自定义下限）若被丢掉，阈值会静默失效。
+         */
+        if (windowDays === undefined && imminentDays === undefined
+            && imminentFloor === undefined && expiringFloor === undefined
+            && subagent === undefined)
+            continue;
+        result[provider] = {
+            ...(windowDays === undefined ? {} : { windowDays }),
+            ...(imminentDays === undefined ? {} : { imminentDays }),
+            ...(imminentFloor === undefined ? {} : { imminentFloor }),
+            ...(expiringFloor === undefined ? {} : { expiringFloor }),
+            ...(subagent === undefined ? {} : { subagent }),
+        };
+    }
+    return result;
+}
+/**
+ * 归一化 {@link SubagentRotationSetting}。
+ *
+ * ## 纪律：宁丢弃，不猜
+ *
+ * 与 {@link sanitizePreferredRotation} 同一取向 —— 脏数据一律**丢字段**而不是
+ * 回落到某个看起来合理的猜测。理由：这些值直接决定「烧哪个号的积分」，
+ * 猜错会**静默消耗用户没打算用的账号**。
+ *
+ * @returns `undefined` = 没有任何有效字段（调用方据此决定是否保留整条）
+ */
+export function sanitizeSubagentRotation(raw) {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw))
+        return undefined;
+    const source = raw;
+    const mode = isSubagentStartMode(source.startMode) ? source.startMode : undefined;
+    /** 没有合法模式 ⇒ 整块无意义（其余字段都依附于某个模式）。 */
+    if (mode === undefined)
+        return undefined;
+    const readPosition = (value) => typeof value === 'number' && Number.isInteger(value) && value >= 1 ? value : undefined;
+    const readText = (value) => typeof value === 'string' && value.length > 0 && value.length <= 200 ? value : undefined;
+    const fixedPosition = readPosition(source.fixedPosition);
+    /**
+     * ⚠️ `fixed` 模式**必须有位次**，否则它等价于「不指定」—— 那就不是 fixed 了。
+     * 丢掉整个模式（回落 follow）比保留一个无目标的 fixed 更安全。
+     */
+    if (mode === 'fixed' && fixedPosition === undefined)
+        return undefined;
+    const model = readText(source.model);
+    const reasoningEffort = readText(source.reasoningEffort);
+    return {
+        startMode: mode,
+        ...(fixedPosition === undefined ? {} : { fixedPosition }),
+        ...(model === undefined ? {} : { model }),
+        ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+    };
 }
 /**
  * 归一化「面板入口」（{@link JetHubState.panelEntry}）。
@@ -623,6 +1018,20 @@ export function sanitizeAccounts(raw) {
             // 无有效项时写 `undefined`：`JSON.stringify` 会整个丢弃该键，
             // 故落盘/传输形态与「从未有过标记」完全一致（不留 `{}` 噪音）。
             modelRateLimits: limits,
+            /**
+             * 封号标记（issue IKS2MV）：时刻走与 `modelRateLimits` **同一个**谓词
+             * （有限、正、Date 范围内 —— 它会进 `new Date()`，脏值抛 `RangeError`），
+             * 报文只保留非空字符串并截断到 200 字符。
+             *
+             * ⚠️ 同样**显式写键名并置于 `...candidate` 之后**：备份文件是用户可编辑输入，
+             * 原样透传会让脏的 `policyBlockedAtMs` 直达选号判据 —— 而封号是**账号级**，
+             * 一条脏值就会让整个账号永久不可选（比逐模型的限流脏值更狠）。
+             */
+            policyBlockedAtMs: isValidResetAtMs(candidate.policyBlockedAtMs) ? candidate.policyBlockedAtMs : undefined,
+            policyBlockedMessage: typeof candidate.policyBlockedMessage === 'string'
+                && candidate.policyBlockedMessage.trim().length > 0
+                ? candidate.policyBlockedMessage.slice(0, 200)
+                : undefined,
             // ⚠️ 四个代理字段统一过闸（2026-10-25 审计 B2-1，见 `PROXY_FIELDS` 的注释）。
             // 与 `modelRateLimits` 同款：**显式写键名并置于展开之后**，否则
             // `candidate` 里的脏值会把清理结果整个覆盖回去（本文件第一版正是如此）。
@@ -672,7 +1081,7 @@ export function sanitizeAccounts(raw) {
  * —— 那时即使失败也只是**一次请求**失败，不再是「账号永久不可用」。
  */
 const PROXY_FIELDS = ['opencodeProxy', 'geminiProxy', 'minimaxIntlProxy', 'qoderProxy'];
-/** 三家解析器共同支持的 scheme。 */
+/** 三家解析器共同支持的 scheme，以及三态强制直连哨兵值 `'direct'`。 */
 const PROXY_SCHEME_RE = /^(?:https?|socks5):\/\/\S+$/i;
 /**
  * 清掉四个代理字段里的**非法值**（返回的键值对会覆盖 `...candidate` 的脏值）。
@@ -687,7 +1096,12 @@ function sanitizeProxyFields(candidate) {
         if (raw === undefined)
             continue;
         const text = typeof raw === 'string' ? raw.trim() : '';
-        out[field] = PROXY_SCHEME_RE.test(text) ? text : undefined;
+        if (text.toLowerCase() === 'direct') {
+            out[field] = 'direct';
+        }
+        else {
+            out[field] = PROXY_SCHEME_RE.test(text) ? text : undefined;
+        }
     }
     return out;
 }
@@ -797,14 +1211,26 @@ class SettingsStore {
             loomyPermanentLocked: value.loomyPermanentLocked === true,
             // 老文档没这个键 → 启用，与升级前行为一致。
             gatewayEnabled: sanitizeGatewayEnabled(value.gatewayEnabled),
+            qoderTrafficGuard: sanitizeQoderTrafficGuard(value.qoderTrafficGuard),
             // 老文档没这个键 → 关闭（安全默认：暴露面变大必须是显式选择）。
             gatewayAllowLan: sanitizeGatewayAllowLan(value.gatewayAllowLan),
             // 老文档没这个键 → 启用（原生搜索本就是新功能，默认开启才符合「装上就能用」）。
             nativeWebSearchEnabled: sanitizeNativeWebSearchEnabled(value.nativeWebSearchEnabled),
+            // 老文档没这个键 → 启用（2026-10-30 用户要求的默认方向）。
+            sessionBalanceEnabled: sanitizeSessionBalanceEnabled(value.sessionBalanceEnabled),
+            // 老文档没这个键 → 空表（= 全部走余额分档，升级前行为）。
+            strictManualOrder: sanitizeStrictManualOrder(value.strictManualOrder),
+            // 老文档没这个键 → 空表（= 全部回落环境变量/默认）。
+            creditWindows: sanitizeCreditWindows(value.creditWindows),
+            // 老文档没这个键 → 空表（= 没有已分配的子代理，与升级前行为一致）。
+            subagentAssignments: sanitizeSubagentAssignmentsOf(value.subagentAssignments),
+            preferredRotation: sanitizePreferredRotation(value.preferredRotation),
             // 老文档没新键 → 按老布尔迁移（只有明确 false 才是「仅设置页」）；两者都没有 → 仅侧栏。
             panelEntry: sanitizePanelEntry(value.panelEntry, value.sidebarEntryEnabled),
             // 老文档没这个键 → 空数组（未自定义），展示侧按声明顺序渲染。
             providerOrder: sanitizeProviderOrder(value.providerOrder),
+            // 老文档没这个键 → 关闭（= 升级前行为：已关闭组仍按声明序沉底）。
+            closedProviderFollowsOrder: sanitizeClosedProviderFollowsOrder(value.closedProviderFollowsOrder),
             // 老文档没这个键 ⇒ `undefined` ⇒ 不附 XFF（与修复前行为逐字节一致）。
             minimaxXff: sanitizeMinimaxXff(value.minimaxXff),
             // 老文档没这个键 → 空表（没有任何供应商被关闭），与升级前行为一致。
@@ -839,6 +1265,7 @@ class SettingsStore {
             loomyPermanentLocked: state.loomyPermanentLocked === true,
             // 开关丢失只会让网关回到默认启用（可逆），故接受老版本重写时丢掉本键。
             gatewayEnabled: state.gatewayEnabled !== false,
+            qoderTrafficGuard: sanitizeQoderTrafficGuard(state.qoderTrafficGuard),
             // ⚠️ **必须带上本键**（与上一行同因）：`replace` 是整体替换语义 —— 漏键会让
             // 用户打开的「允许局域网访问」在任何一次其它写入时被抹掉，重启后**静默
             // 回到只绑回环**（可逆但用户会以为坏了）。缺键语义为关闭（安全默认）。
@@ -852,6 +1279,19 @@ class SettingsStore {
             //    replace 载荷里根本没有本键，新实例读回 `true`。
             nativeWebSearchEnabled: state.nativeWebSearchEnabled !== false,
             // ⚠️ **必须带上本键**（与 `nativeWebSearchEnabled` 同因，是同一个
+            //    `replace` 整体替换陷阱）：漏键会让用户明确关闭的「ZCode 会话负载
+            //    均衡」在任何一次其它写入时被抹掉，重启后**静默回到开启**。
+            sessionBalanceEnabled: state.sessionBalanceEnabled !== false,
+            // ⚠️⚠️ **必须带上本键**（与前几个新键是**同一个** `replace` 整体替换陷阱）：
+            //    漏键 ⇒ 用户开过的「严格手动顺序」在**任何**一次其它写入（改账号 / 改黑名单
+            //    / 改网关 / 拖顺序 / 切面板入口）时被抹掉，重启后**静默回到余额分档优先**。
+            //    症状极难归因：用户只会看到「拖拽又不灵了」，而面板序号还停在 1。
+            //    过一遍 sanitize：入参可能来自任何调用方，脏值不该被写进文档。
+            strictManualOrder: sanitizeStrictManualOrder(state.strictManualOrder),
+            creditWindows: sanitizeCreditWindows(state.creditWindows),
+            subagentAssignments: sanitizeSubagentAssignmentsOf(state.subagentAssignments),
+            preferredRotation: sanitizePreferredRotation(state.preferredRotation),
+            // ⚠️ **必须带上本键**（与 `nativeWebSearchEnabled` 同因，是同一个
             //    `replace` 整体替换陷阱的第二个受害者）：漏键会让用户改过的
             //    「面板入口」在**任何**一次账号/黑名单/网关/顺序写入时被抹掉，
             //    重启后**静默回到默认「仅侧栏」**（用户本以为改过了它）。
@@ -859,6 +1299,11 @@ class SettingsStore {
             panelEntry: sanitizePanelEntry(state.panelEntry),
             // 顺序丢失只会回到声明顺序（可逆，重拖一次即恢复），同理接受丢失。
             providerOrder: state.providerOrder ?? [],
+            // ⚠️ **必须带上本键**（与 `nativeWebSearchEnabled` 同因，是同一个 `replace`
+            //    整体替换陷阱）：漏键会让用户打开的「已关闭供应商跟随手动排序」在
+            //    **任何**一次账号 / 黑名单 / 网关 / 顺序写入时被抹掉，重启后**静默
+            //    回到声明序**（用户只会以为「开关自己关了」）。缺键 / 脏值一律写 false。
+            closedProviderFollowsOrder: state.closedProviderFollowsOrder === true,
             // ⚠️ **必须带上本键**：`replace` 是整体替换语义 ⇒ 漏键会让用户设置的
             //    XFF 在**任何**一次账号/黑名单/网关/顺序写入时被抹掉，
             //    进而「国际站明明能用却突然又开始 307」—— 症状极难对应到本键。
@@ -953,6 +1398,47 @@ const REF_PREFIX_TO_PROVIDER = [
     //    上游整套反代命名空间都不存在，且 `account.create` 生成的账号 ref 恒为
     //    `${provider.toUpperCase()}_ACCOUNT_${suffix}` —— 两者必须对上，否则本表认不出它。
     ['MODELSCOPE', 'modelscope'],
+    // ⚠️ **本 fork 独有**的 provider（qiniu，2026-10-29）—— 同款坑第 **六** 次。
+    // 漏加 = `QINIU_ACCOUNT_*` 的账号在 `state.json` 缺失时**静默消失**
+    //（凭据还在 `.credentials.yaml` 里，只是索引建不出来，用户只能重新粘贴 Key）。
+    //
+    // ⚠️ 前缀取 `QINIU`：`account.create` 生成的账号 ref 恒为
+    //    `${provider.toUpperCase()}_ACCOUNT_${suffix}`（见 `qiniu-rpc.ts` 的
+    //    `qiniuSlotNamesOf`），两者必须对上，否则本表认不出它。
+    ['QINIU', 'qiniu'],
+    // ⚠️ **本 fork 独有**的 provider（monkeycode，2026-11-02）—— 同款坑又一次。
+    // 漏加 = `MONKEYCODE_ACCOUNT_*` 的账号在 `state.json` 缺失时**静默消失**
+    //（凭据还在 `.credentials.yaml` 里，只是索引建不出来，用户只能重新粘贴 Key）。
+    //
+    // ⚠️ 前缀取 `MONKEYCODE`：`monkeycode-rpc.ts` 的 `monkeycodeSlotNamesOf`
+    //    生成的 ref 恒为 `MONKEYCODE_ACCOUNT_${suffix}`，两者必须对上。
+    ['MONKEYCODE', 'monkeycode'],
+    // ⚠️ 国际站（2026-11-02，2026-11-02 接入）—— script 同款坑第 **八** 次。
+    //    与 `MONKEYCODE` 是**超串关系**（`MONKEYCODEINTL` 以 `MONKEYCODE` 开头）——
+    //    顺序由 `ACCOUNT_REF_RE` 内部的**长度降序排序**保证，与本数组书写顺序无关
+    //    （与 `MINIMAX` / `MINIMAXINTL`、`AUTOCLAW` / `AUTOCLAWINTL` 同型）。
+    //    漏加 = 国际站账号在 `state.json` 缺失时**静默消失**（凭据还在
+    //    `.credentials.yaml` 里，只是索引建不出来，用户只能重新登录）。
+    ['MONKEYCODEINTL', 'monkeycodeintl'],
+    // ⚠️ AgnesCode 两站（2026-11-19，本 fork 独有）：同款坑第 N 次。
+    //    漏加 = 该站账号在 `state.json` 缺失时**静默消失**（凭据还在
+    //    `.credentials.yaml` 里，只是索引建不出来，用户只能重新导入登录态）。
+    //    ⚠️ 两者是**超串关系**（`AGNESCODEINTL` 以 `AGNESCODE` 开头），顺序由
+    //    `ACCOUNT_REF_RE` 内部的**长度降序排序**保证，与本数组书写顺序无关。
+    //    ⚠️ 前缀必须与 `account.create` 生成的
+    //    `${provider.toUpperCase()}_ACCOUNT_${suffix}` 逐字对上。
+    ['AGNESCODE', 'agnescode'],
+    ['AGNESCODEINTL', 'agnescodeintl'],
+    ['TODAY', 'today'],
+    ['TODAYINTL', 'todayintl'],
+    // ⚠️ 百智云（`BAIZHI_ACCOUNT_*`，2026-11-02）：与 MONKEYCODE 系列**无前缀关系**，
+    //    但同样必须登记 —— 漏了它，`state.json` 里的账号列表损坏/缺失时，
+    //    从凭据 ref 反推 provider 会失败 ⇒ 账号在重启后**静默消失**。
+    ['BAIZHI', 'baizhi'],
+    // ⚠️ QuWork（`QURWORK_ACCOUNT_*`，2026-12-08）：与 BAIZHI 同款。
+    //    漏加 = `state.json` 缺失/损坏时，账号从凭据 ref 反推 provider 失败
+    //    ⇒ 重启后**静默消失**（凭据还在 `.credentials.yaml` 里）。
+    ['QURWORK', 'qurwork'],
     // ⚠️ 第 14 个 provider（gemini，2026-10-03）—— 同款坑第 **三** 次。
     // 漏加 = `GEMINI_ACCOUNT_*` 的账号在 `state.json` 缺失时静默消失
     //（凭据还在 `.credentials.yaml` 里，只是索引建不出来，用户只能重新授权）。
@@ -979,6 +1465,21 @@ const REF_PREFIX_TO_PROVIDER = [
     //    —— 漏加会让 `jet-hub-store.spec.ts` 的派生用例变红）。账号 ref 形态沿用
     //    统一规则 `CODELY_ACCOUNT_${suffix}`（`account.create` 的前缀规则）。
     ['CODELY', 'codely'],
+    // ⚠️ 腾讯 Marvis（2026-11-09）—— 同款坑第 **十** 次。
+    // 漏加 = `MARVIS_ACCOUNT_*` 的账号在 `state.json` 缺失时**静默消失**
+    //（凭据还在 `.credentials.yaml` 里，只是索引建不出来，用户只能重新登录）。
+    ['MARVIS', 'marvis'],
+    // ⚠️ 超级麦吉（Magicrew，2026-10-29）—— 同款坑第 **八** 次。
+    // 漏加 = `MAGICREW_ACCOUNT_*` 的账号在 `state.json` 缺失时**静默消失**
+    //（凭据还在 `.credentials.yaml` 里，只是索引建不出来，用户只能重新导入）。
+    ['MAGICREW', 'magicrew'],
+    // ⚠️ MagiCrew 国际站（`magicrewintl`，2026-11-01）—— 同款坑第 **九** 次。
+    // 漏加 = `MAGICREWINTL_ACCOUNT_*` 的账号在 `state.json` 缺失时**静默消失**
+    //（凭据还在 `.credentials.yaml` 里，只是索引建不出来，用户只能重新导入）。
+    // ⚠️ 与 `MAGICREW` 是**超串关系**（`MAGICREWINTL` 以 `MAGICREW` 开头）——
+    //    顺序由 `ACCOUNT_REF_RE` 内部的**长度降序排序**保证，与本数组书写顺序无关
+    //    （与 `MINIMAX` / `MINIMAXINTL`、`AUTOCLAW` / `AUTOCLAWINTL` 同型）。
+    ['MAGICREWINTL', 'magicrewintl'],
     // ⚠️ 第 19 个 provider（autoclawintl，2026-10-20）—— 同款坑第 **七** 次。
     // 漏加 = `AUTOCLAWINTL_ACCOUNT_*` 的账号在 `state.json` 缺失时**静默消失**
     //（凭据还在 `.credentials.yaml` 里，只是索引建不出来，用户只能重新导入）。
@@ -986,6 +1487,13 @@ const REF_PREFIX_TO_PROVIDER = [
     //    顺序由 `ACCOUNT_REF_RE` 内部的**长度降序排序**保证，与本数组书写顺序无关
     //    （与 `MINIMAX` / `MINIMAXINTL` 同型）。
     ['AUTOCLAWINTL', 'autoclawintl'],
+    // ⚠️ **本 fork 独有**（豆包，2026-10-29）—— 同款坑第 **十** 次。
+    // ⚠️ 本次是**由守卫抓出来的**（`jet-hub-store.spec.ts` 的
+    //    「恢复表覆盖客户端 PROVIDERS 的全部 provider」当场红、并点名 doubao）：
+    //    豆包接入时漏登记本表 ⇒ `DOUBAO_ACCOUNT_*` 的账号在 `state.json` 缺失时
+    //    **静默消失**（凭据还在 `.credentials.yaml` 里，只是索引建不出来）。
+    //    这正是那张表存在的理由，也是「守卫比人眼可靠」的又一例。
+    ['DOUBAO', 'doubao'],
 ];
 /**
  * 账号凭据 ref 形态：`{PREFIX}_ACCOUNT_{SUFFIX}`（前缀由单一真相源派生）。
@@ -1099,7 +1607,18 @@ function accountFromCredentialRef(ref) {
     const provider = REF_PREFIX_TO_PROVIDER.find(([candidate]) => candidate === prefix)?.[1];
     if (provider === undefined)
         return undefined;
-    const id = `${provider}-${suffix.toLowerCase()}`;
+    /**
+     * ⚠️⚠️ **站点后缀 `_INTL` 必须转成 `-intl`**（issue #215）。
+     *
+     * 凭据 ref 必须是 POSIX 标识符，**不能含连字符** ⇒ 国际站账号的 ref 只能是
+     * `MODELSCOPE_ACCOUNT_<TAIL>_INTL`；而它的**账号 id**（`modelscopeSlotNamesOf` 产出）
+     * 是 `modelscope-<tail>-intl`。若这里直接 `provider-suffix` 拼，会得到
+     * `modelscope-<tail>_intl` —— 与 canonical id 不一致，后果是
+     * 「恢复出来的账号与已有账号对不上 ⇒ 旧账号变孤儿、同一 Key 出现两条」。
+     */
+    const canonicalSuffix = suffix.toLowerCase()
+        .replace(/_intl$/, '-intl');
+    const id = `${provider}-${canonicalSuffix}`;
     return {
         id,
         provider,
@@ -1107,10 +1626,34 @@ function accountFromCredentialRef(ref) {
         enabled: true,
         credentialRef: ref,
         createdAt: Date.now(),
-        refreshable: true,
+        /**
+         * ⚠️ 恢复路径**不能一律写 `true`**（2026-11-03 PR #171 合并审计）。
+         *
+         * 这个值是「凭据能不能自动续期」的镜像：静态 Key 渠道（MonkeyCode 两站 /
+         * 百智云）在上游**没有任何 refresh 端点**，正常建号时都写 `false`
+         * （`monkeycode-rpc.ts` / `baizhi-rpc.ts` / `jet-hub-rpc.ts:5179,5339`）。
+         * 从残留凭据恢复时写 `true` ⇒ 卡片会显示「· 自动续期」，与事实相反，
+         * 且会把「凭据已过期」的排查方向带偏。
+         *
+         * 其余 provider 保持 `true`（绝大多数确有 refresh 端点）；将来新增
+         * 「静态材料」渠道时要把 id 一并加进来 —— 这是一张**只增不改**的例外表。
+         */
+        refreshable: provider !== 'monkeycode'
+            && provider !== 'monkeycodeintl'
+            && provider !== 'baizhi',
     };
 }
 /** 文件后端：`$DSH_HOME/jet-hub/state.json`（原子写）。 */
+function readJetHubStateDocument(path) {
+    const text = readFileSync(path, 'utf-8');
+    try {
+        return JSON.parse(text);
+    }
+    catch {
+        // JSON.parse 的错误可能带原文片段，状态包含代理凭据，不能回显。
+        throw new Error('状态文件内容不是有效的 JSON');
+    }
+}
 class FileStore {
     home;
     path;
@@ -1129,11 +1672,23 @@ class FileStore {
         try {
             if (!existsSync(this.path))
                 return this.bootstrapFromCredentialRefs();
-            const parsed = JSON.parse(readFileSync(this.path, 'utf-8'));
-            if (typeof parsed !== 'object' || parsed === null)
-                return undefined;
+            const parsed = readJetHubStateDocument(this.path);
+            // ⚠️⚠️ **文档形状坏掉也必须抛，不能返回 `undefined`**（2026-11-05 三审 P0-1）：
+            // `undefined` 与「全新安装」同形，而 `AccountPool.ensureLoaded()` 会把
+            // 空缓存当成已载入 ⇒ 下一次写入整体覆盖磁盘文档。
+            if (typeof parsed !== 'object' || parsed === null) {
+                throw new Error(`${this.path} 不是 JSON 对象（文档已损坏）`);
+            }
             const value = parsed;
+            const droppedFields = new Set();
+            const networkPanel = sanitizeNetworkPanelSettings(value.networkPanel, {
+                onDrop: (field) => droppedFields.add(field),
+            });
+            if (droppedFields.size > 0) {
+                this.logger?.warn?.(`[network-config] state.json 中的面板代理配置包含无效条目，已自动忽略字段：${[...droppedFields].join(', ')}`);
+            }
             return {
+                ...(networkPanel === undefined ? {} : { networkPanel }),
                 accounts: sanitizeAccounts(value.accounts),
                 disabledModels: sanitizeDisabledModels(value.disabledModels),
                 // 老文档没这个键 → 空表（没有任何拒绝），与升级前行为一致。
@@ -1146,14 +1701,26 @@ class FileStore {
                 loomyPermanentLocked: value.loomyPermanentLocked === true,
                 // 老文档没这个键 → 启用，与升级前行为一致。
                 gatewayEnabled: sanitizeGatewayEnabled(value.gatewayEnabled),
+                qoderTrafficGuard: sanitizeQoderTrafficGuard(value.qoderTrafficGuard),
                 // 老文档没这个键 → 关闭（安全默认，与读站点 A 同判据）。
                 gatewayAllowLan: sanitizeGatewayAllowLan(value.gatewayAllowLan),
                 // 老文档没这个键 → 启用，与升级前行为一致。
                 nativeWebSearchEnabled: sanitizeNativeWebSearchEnabled(value.nativeWebSearchEnabled),
+                // 老文档没这个键 → 启用，与升级前行为一致。
+                sessionBalanceEnabled: sanitizeSessionBalanceEnabled(value.sessionBalanceEnabled),
+                // 老文档没这个键 → 空表（= 全部走余额分档，与升级前行为一致）。
+                strictManualOrder: sanitizeStrictManualOrder(value.strictManualOrder),
+                // 老文档没这个键 → 空表（= 全部回落环境变量/默认）。
+                creditWindows: sanitizeCreditWindows(value.creditWindows),
+                // 老文档没这个键 → 空表（= 没有已分配的子代理，与升级前行为一致）。
+                subagentAssignments: sanitizeSubagentAssignmentsOf(value.subagentAssignments),
+                preferredRotation: sanitizePreferredRotation(value.preferredRotation),
                 // 老文档没新键 → 按老布尔迁移（与 `SettingsStore` 同一判据）；两者都没有 → 仅侧栏。
                 panelEntry: sanitizePanelEntry(value.panelEntry, value.sidebarEntryEnabled),
                 // 老文档没这个键 → 空数组（未自定义），展示侧按声明顺序渲染。
                 providerOrder: sanitizeProviderOrder(value.providerOrder),
+                // 老文档没这个键 → 关闭（= 升级前行为：已关闭组仍按声明序沉底）。
+                closedProviderFollowsOrder: sanitizeClosedProviderFollowsOrder(value.closedProviderFollowsOrder),
                 // 老文档没这个键 ⇒ `undefined` ⇒ 不附 XFF（与修复前行为逐字节一致）。
                 minimaxXff: sanitizeMinimaxXff(value.minimaxXff),
                 // 老文档没这个键 → 空表（没有任何供应商被关闭），与升级前行为一致。
@@ -1161,8 +1728,32 @@ class FileStore {
             };
         }
         catch (error) {
-            this.logger?.warn(`[jet-hub] 读取 ${this.path} 失败，本次以空列表启动: ${String(error)}`);
-            return undefined;
+            // ⚠️⚠️ **不能吞成 `undefined`**（2026-11-05 三审 P0-1）：`undefined` 与
+            // 「全新安装」同形，而 `AccountPool.ensureLoaded()` 会把空缓存当成已载入
+            // ⇒ 下一次写入用空状态**整体覆盖**磁盘文档（账号 / 黑名单 / 关闭意图全丢）。
+            // 抛出去交给调用方：`ensureLoaded` 不置 `loaded`，RPC 层转成用户可见错误，
+            // 下一次访问会重试读盘。
+            this.logger?.warn(`[jet-hub] 读取 ${this.path} 失败：${String(error)}`);
+            // ⚠️⚠️ **必须把路径与出路包进面向用户的消息**（2026-11-05 四审契约 P1-1）。
+            //
+            // 原始 `JSON.parse` 的 `SyntaxError.message` 形如
+            // `Expected property name or '}' in JSON at position 2 (line 1 column 3)`
+            // —— **不含路径**，而它会被 RPC 层原样透给用户
+            //（`{ code: 'jet-hub/handler-failed', message }`）。用户看到的就是一条
+            // **无法操作的英文解析错误**：既不知道坏的是哪个文件，也不知道该怎么办。
+            // 而 `AccountPool.ensureLoaded()` 被**全部**读方法调用 ⇒ 每次 RPC 都重新
+            // 读盘并抛错；19 个 `writeAccounts` 调用点写之前都要先读 ⇒ **写也全失败**
+            // ⇒ 面板能打开、能点「重试」，但重试**必然**失败，且用户无法添加账号、
+            // 改设置、开关供应商、改黑名单。
+            //
+            // ⚠️ 自查出路只有两条，文案里必须点名（两条都实测可用）：
+            // ① `backup.import` 的 **`replace`** 模式（`src/backup.ts` 只在 `merge`
+            //    分支调 `getStateSnapshot` ⇒ `replace` 不读当前状态，故可用）；
+            // ② 手动删除该文件（丢本地索引，但凭据本体在 `.credentials.yaml` 里）。
+            throw new Error(`读取账号状态文件失败（${this.path}）：`
+                + `${error instanceof Error ? error.message : String(error)}。`
+                + '可在「备份恢复」里导入一份备份（选择「替换」模式），'
+                + '或删除该文件后重新添加账号。', { cause: error });
         }
     }
     async save(state) {
@@ -1180,9 +1771,18 @@ class FileStore {
     }
     write(state) {
         mkdirSync(join(this.home, 'jet-hub'), { recursive: true });
-        const tmp = `${this.path}.tmp`;
-        writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf-8');
-        renameSync(tmp, this.path);
+        const tmp = `${this.path}.${randomUUID()}.tmp`;
+        try {
+            writeFileSync(tmp, JSON.stringify(state, null, 2), { encoding: 'utf-8', mode: 0o600, flag: 'wx' });
+            renameSync(tmp, this.path);
+        }
+        catch (error) {
+            try {
+                unlinkSync(tmp);
+            }
+            catch { /* 文件可能尚未创建。 */ }
+            throw error;
+        }
     }
     /**
      * 首次启动的数据恢复（**仅在状态文档不存在时**执行一次）。
@@ -1223,10 +1823,20 @@ class FileStore {
                 gatewayAllowLan: false,
                 // 同上：恢复出的文档不含原生搜索开关信息 → 启用（与全新安装一致）。
                 nativeWebSearchEnabled: true,
+                // 同上：恢复出的文档不含会话负载均衡开关信息 → 启用（与全新安装一致）。
+                sessionBalanceEnabled: true,
+                // 同上：恢复出的文档不含严格手动顺序信息 → 空表（与全新安装一致）。
+                strictManualOrder: {},
+                creditWindows: {},
+                // 同上：账号文件里没有子代理分配 → 空表（与全新安装一致）。
+                subagentAssignments: {},
+                preferredRotation: {},
                 // 同上：恢复出的文档不含面板入口信息 → 默认「仅侧栏」（与全新安装一致）。
                 panelEntry: DEFAULT_PANEL_ENTRY,
                 // 凭据文件里也没有顺序信息 → 空数组（未自定义，与全新安装一致）。
                 providerOrder: [],
+                // 凭据文件里也没有该开关信息 → 关闭（与全新安装一致）。
+                closedProviderFollowsOrder: false,
                 // 凭据文件里没有 XFF 设置 → 不附头（与全新安装一致）。
                 minimaxXff: undefined,
                 // 凭据文件里也没有关闭意图 → 空表（与全新安装一致）。

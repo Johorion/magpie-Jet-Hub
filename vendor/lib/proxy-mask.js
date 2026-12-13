@@ -24,6 +24,20 @@
  * 那里更不能因为「地址本身不合法」而再抛一次。
  */
 export function maskProxyPassword(url) {
-    return url.replace(/^(\w+:\/\/[^:@/]+):[^@/]*@/, '$1:***@');
+    /**
+     * ⚠️ **不能锚定 `^`**（2026-10-31 加固）且覆盖三种常见凭据形态：
+     * 1. 带 scheme 的 `scheme://user:pass@host`（pass 内部允许含 `@`，用 `(?!\w+:\/\/)` 防跨段吞字）；
+     * 2. 带 scheme 的纯 token userinfo（如 `http://secretToken@host:1`）；
+     * 3. 缺 scheme 的 `user:pass@host:port`（`normalizeProxy` 允许缺 scheme 时自动补 `http://`，
+     *    报错日志或脏输入里若不含 `scheme://` 也必须遮住冒号后的口令，且不误伤「没有冒号」的邮箱形态）。
+     */
+    return url
+        .replace(/(\w+:\/\/[^:@/]+):(?:(?!\w+:\/\/)[^/])*@/g, '$1:***@')
+        .replace(/(\w+:\/\/)[^:@/\s]+@/g, '$1***@')
+        .replace(/(^|[\s（(\['"])([^:@/\s（(\['"]+):(?:(?!\w+:\/\/)[^/\s])+@/g, '$1$2:***@');
+}
+/** 面板与出口探测只显示规范化 URL 的目的地，认证信息整体移除。 */
+export function safeProxyDestinationLabel(normalizedUrl) {
+    return normalizedUrl.replace(/^([a-z0-9+.-]+:\/\/)[^/]*@/i, '$1');
 }
 //# sourceMappingURL=proxy-mask.js.map

@@ -2,6 +2,10 @@ import { Context } from '@deepseek-ai/cordis';
 import type { BuddyCredential } from './buddy.js';
 import type { BuddyProduct } from './product.js';
 import type { AggregateAllowedMap, AggregateOrderMap, AggregateOrderMode, AggregateRejectionMap, JetHubState, ModelDisableMap, PanelEntry, PermanentLockMap } from './jet-hub-store.js';
+import type { CreditWindowSetting, RotationStartTier, SubagentRotationSetting } from './jet-hub-store.js';
+import type { SubagentAssignment, SubagentAssignmentMap } from './subagent-rotation.js';
+import { type NetworkPanelSettings } from './network-config.js';
+import { type QoderTrafficProvider } from './qoder-traffic-guard.js';
 import type { CodeArtsCredential, ProviderAccountEntry, ProviderAccountStatus } from './types.js';
 export { JET_HUB_NS } from './jet-hub-store.js';
 export type { ModelDisableMap, ProviderClosedMap } from './jet-hub-store.js';
@@ -171,6 +175,18 @@ export declare function asProxyText(value: unknown): string;
  * @returns 空串 → `直连`；否则脱敏后的 label（保留 scheme/user/host/port）。
  */
 export declare function proxyLogText(value: unknown): string;
+/**
+ * 该账号是否**被上游策略封禁**（账号级，Gitee issue IKS2MV）。
+ *
+ * ⚠️ 判据与 `modelRateLimits` **刻意不同**：
+ * - 限流是**逐模型**的（`candidateAccounts` 按目标模型比对 `modelRateLimits[modelId]`）；
+ * - 封禁是**整个账号**的（11140 的实测语义：同一账号在 2 个模型上 200、在 4 个模型上
+ *   403/11140 —— 拦截按账号生效）。故这里**不看任何模型**，只要标记存在就排除。
+ *
+ * ⚠️ 值域走 `isValidResetAtMs`：备份文件可编辑，脏值（`'x'` / `1e308`）若被当成
+ * 真值会让账号**永久不可选**（比逐模型脏值更狠）。
+ */
+export declare function isPolicyBlockedAccount(entry: Pick<ProviderAccountEntry, 'policyBlockedAtMs'>): boolean;
 export declare class AccountPool {
     private readonly ctx;
     /** 持久化后端；两个后端都不可用时是仅内存实现。 */
@@ -257,6 +273,7 @@ export declare class AccountPool {
      * 的唯一后果是回到默认启用，用户再关一次即可。
      */
     private gatewayEnabledCache;
+    private qoderTrafficGuard;
     /**
      * 「允许局域网访问」开关的进程内副本（2026-10-20）。
      *
@@ -277,6 +294,88 @@ export declare class AccountPool {
      */
     private nativeWebSearchCache;
     /**
+     * 「ZCode 会话负载均衡」开关的进程内副本。
+     *
+     * 缺键语义是**启用**（与 {@link nativeWebSearchCache} 同一方向）：老文档没有
+     * 本键时保持会话亲和，不会因读取失败而静默改回「手动顺序压一个号」
+     *（那正是 2026-10-30 用户要求修掉的形态）。
+     *
+     * ⚠️ 与 {@link nativeWebSearchCache} 同级、**不需要**独立文档：丢失本键的
+     * 唯一后果是回到手动顺序，用户再开一次即可。
+     */
+    private sessionBalanceCache;
+    /**
+     * 「严格手动顺序」开关表的进程内副本（{@link StrictManualOrderMap}）。
+     *
+     * 缺键语义是**关闭**（= 升级前行为：先按积分到期档位、档内才看手动顺序）。
+     *
+     * ⚠️ 方向取决于「能不能接受静默的行为反转」而不是「哪个更像缺陷」：把默认写成
+     * 开启，等于让所有老用户升级后**在不知情的前提下**改变选号策略（余额分档不再
+     * 生效 ⇒ 永久积分可能被提前消耗、临期积分可能放过期）。默认关闭时最坏结果只是
+     * 「用户仍需要显式开一次开关」，那是可见、可逆的。
+     */
+    private strictManualOrderCache;
+    /**
+     * per-provider 分档窗口覆盖值的进程内副本（{@link CreditWindowMap}）。
+     *
+     * 缺键语义是**回落环境变量/默认**（= 升级前行为：全局 15 / 5）。
+     *
+     * ⚠️ **每次现读，不缓存给调用方**（与 {@link strictManualOrderCache} 同款纪律）：
+     * 用户在弹窗里保存后，窗口必须**立刻**对后续请求生效 ——
+     * 消费者（`resolveCreditWindow`）每次都问本表，不允许把值存进构造期字段。
+     */
+    private creditWindowCache;
+    /**
+     * 子代理分配表（provider → sessionId → 分配）。
+     *
+     * ⚠️ **必须持久化**：插件重启后收不到已发过的 `subagent/start`，
+     * 若不落盘，正在跑的子代理会退化成「用主代理起点」。
+     */
+    private subagentAssignmentCache;
+    private preferredRotationCache;
+    /**
+     * ★★★ **每个会话「实际在用」的账号 id**（2026-11-25 新增，**纯内存、不落盘**）。
+     *
+     * ## 它解决什么（用户原话）
+     *
+     * > 「子代理轮换起点策略的参考对象，是主代理**实际在使用的帐号**，
+     * >   而不是下拉框选择的，这样可以统一默认状态跟用户选择的，
+     * >   都是实际当时在使用的帐号」
+     *
+     * ⇒ 主代理下拉框选位次 5，但位次 5 的号临期烧完、实际已切到位次 6 ——
+     *   子代理的起点策略必须参照**位次 6**，不是下拉框的位次 5。
+     *
+     * ## ⚠️ 为什么必须按**会话**分组（`provider → sessionId → accountId`）
+     *
+     * 同时有多个主代理会话时，各自用的号不同。若只记 `provider → accountId`
+     * （Qoder 的 `activeQoderAccountId` 就是那种形态），子代理会参照
+     * **最后一个发过请求的会话**的账号，而不是**它自己父会话**的账号
+     * ⇒ 多会话并发时串味。
+     *
+     * ## ⚠️ 为什么不落盘
+     *
+     * 这是**瞬时运行态**：插件重启后「当前在用哪个号」已经无从得知
+     * （下一个请求会重新选）。落盘一份过期值反而会让子代理参照错号。
+     * ⇒ 重启后表为空，消费方按 `preferredRotationFor`（下拉框位次）回落
+     *   —— 与用户确认过的降级路径一致。
+     */
+    private activeAccountCache;
+    /**
+     * ★★★ **无档位 provider 的子代理起点位次**（2026-11-25，**纯内存**）。
+     *
+     * ## 为什么不能复用 `preferredRotationCache`
+     *
+     * `preferredRotationCache` 的条目**必须带档位**（`sanitizePreferredRotation`
+     * 会丢弃无档位条目），而 ACCIO / ASTUDIO / MAGICREW 这类纯 key 池**没有档位**。
+     * 硬塞进去只有两种结局：被 sanitize 丢掉（等于没写），或让主代理的
+     * `tierStillHeld` 判据拿到脏数据。
+     *
+     * ⇒ 子代理在无档位 provider 上用这张独立表：**只记位次，不记档位**。
+     *
+     * ⚠️ 纯内存：重启后丢失 ⇒ 下次请求重新按策略算一次（可接受，
+     * 与 `activeAccountCache` 同一取向）。
+     */
+    private subagentStartPositionCache; /**
      * 「面板入口」的进程内副本：Jet Hub 的唯一入口位置（两个取值互斥）。
      *
      * 缺键语义是 `'sidebar'`「仅侧栏」（与 {@link nativeWebSearchCache} 同一方向）：
@@ -295,6 +394,14 @@ export declare class AccountPool {
      * 数组语义见 `jet-hub-store.ts` 的 `JetHubState.providerOrder`。
      */
     private providerOrderCache;
+    /**
+     * 「已关闭供应商跟随手动排序」开关的进程内副本（缺省 `false` = 声明序）。
+     *
+     * 纯展示偏好：丢失只会回到声明序（可逆，重开一次开关即恢复），与
+     * {@link providerOrderCache} 同级。缺键语义为**关闭** —— 打开它是对既有
+     * 展示顺序的扩大，不能替老用户默认做主。
+     */
+    private closedProviderFollowsOrderCache;
     /**
      * MiniMax **国际站**绕过分流用的 `X-Forwarded-For` 值（进程内副本）。
      *
@@ -358,6 +465,8 @@ export declare class AccountPool {
      * `store.save()` 本身是异步的，两个写者的 `save` 可以乱序完成。
      */
     private storeChain;
+    private networkPanelCache;
+    private networkPanelRevision;
     /** 锁定表的独立后端（权威落盘点）。 */
     private readonly lockStore;
     /**
@@ -422,6 +531,14 @@ export declare class AccountPool {
      * ——否则后续所有写都会跟着拒绝，账号池进入永不落盘状态。
      */
     private queueStoreSave;
+    getNetworkPanelSnapshot(): {
+        settings: NetworkPanelSettings | undefined;
+        revision: number;
+    };
+    /** 预览校验在同一条写队列中完成；只有整份状态保存成功才替换运行路由。 */
+    updateNetworkPanelSettings(mutate: (current: NetworkPanelSettings | undefined, revision: number) => NetworkPanelSettings | undefined, publish: (next: NetworkPanelSettings | undefined) => void, options?: {
+        clearAccountProxies?: boolean;
+    }): Promise<void>;
     /**
      * 持久化账号列表（同时更新进程内权威副本）。
      *
@@ -513,9 +630,16 @@ export declare class AccountPool {
      * ⇒ 语义定为：**「打开任意一个模型」= 用户想让这个供应商可用** ⇒ 清除意图，
      * 之后由派生判据（黑名单是否覆盖全目录）如实反映「还剩几个关着」。
      *
-     * ⚠️ 三个打开入口（`setModelDisabled(false)` / `clearModelsDisabled` /
+     * ⚠️ **三个**打开入口（`setModelDisabled(false)` / `clearModelsDisabled` /
      * `clearDisabledModels`）都在**本类内部**调用它 —— 调用方（RPC 层）不需要
      * 记得清，这正是「收口到一个实现」的目的。
+     *
+     * ⚠️ **第四个入口刻意不走这里**：`clearModelsWithProviderClosed`（见下）必须
+     * 「清黑名单 + 清意图」**一次落盘**（Gitee issue IKP8OF —— 分两次会在两次
+     * `replace` 之间留下「黑名单空 + 意图真」，重启后该供应商的模型选择器恒空）。
+     * 所以它**内联** `delete providerClosedCache[provider]`，而不是调本方法
+     *（本方法走 `setProviderClosed` ⇒ 独立落盘）。**这不是漏收口，是刻意的**：
+     * 谁要在这条路径上「顺手统一」成分两步的写法，就会把 IKP8OF 原样挖回来。
      */
     private clearProviderClosed;
     /**
@@ -619,6 +743,8 @@ export declare class AccountPool {
      * {@link gatewayEnabledCache}。
      */
     gatewayEnabled(): boolean;
+    qoderTrafficGuardEnabled(provider: QoderTrafficProvider): boolean;
+    setQoderTrafficGuardEnabled(provider: QoderTrafficProvider, enabled: boolean): Promise<void>;
     /**
      * 打开/关闭本机 OpenAI 网关并落盘。
      *
@@ -660,6 +786,206 @@ export declare class AccountPool {
      */
     setNativeWebSearchEnabled(enabled: boolean): Promise<void>;
     /**
+     * 「ZCode 会话负载均衡」开关当前是否启用。
+     *
+     * 缺键语义为**启用**（见 {@link sessionBalanceCache}）。
+     *
+     * ⚠️ 调用方（`credential-resolver.ts` 与 `zcode-adapter.ts` 的选号路径）
+     * **必须每次现读**，不能缓存返回值：用户随时可能在 Jet Hub 页头切换。
+     */
+    sessionBalanceEnabled(): boolean;
+    /**
+     * 打开/关闭「ZCode 会话负载均衡」并落盘。
+     *
+     * 关闭后 ZCode 回到「手动顺序首个可用账号」的既有语义 —— 与开关加入前
+     * 逐字节同路径（`getAvailableAccount`），不经过 session 排序。
+     */
+    setSessionBalanceEnabled(enabled: boolean): Promise<void>;
+    /**
+     * 该 provider 是否开启了「严格手动顺序」。
+     *
+     * **开** = 拖拽顺序是**唯一**的优先级判据：选号器不再按积分到期档位重排先后
+     *（「锁定永久积分」这道门照旧生效 —— 只剩永久积分的账号依然不可用）；
+     * **关**（缺键 / 老文档）= 升级前行为：余额分档优先、档内才看手动顺序。
+     *
+     * ⚠️ 调用方（`credential-resolver.ts` 的分档编排）**必须每次现读**，不能缓存
+     * 返回值：用户在面板上随时可能切换。
+     *
+     * ⚠️ 缺键语义是**关闭**，见 {@link strictManualOrderCache} 的说明。
+     */
+    strictManualOrder(provider: string): boolean;
+    /**
+     * 打开/关闭某 provider 的「严格手动顺序」并落盘。
+     *
+     * ⚠️ 与 {@link setProviderClosed} 同款：走同一条写队列（`queueStoreSave`），
+     * 不能自己 `store.save(...)` —— 那会与账号/黑名单的写入乱序覆盖。
+     */
+    setStrictManualOrder(provider: string, enabled: boolean): Promise<void>;
+    /**
+     * 读某 provider 的**分档窗口覆盖设置**（`undefined` = 未设置 ⇒ 回落环境变量/默认）。
+     *
+     * ⚠️ **调用方必须每次现读**，不能把返回值存进构造期字段：
+     * 用户在弹窗里保存后，窗口必须立刻对后续请求生效（不需要重启/重选模型/切会话）。
+     * 消费者的唯一正确用法见 `src/credit-window.ts` 的 `resolveCreditWindow`。
+     *
+     * ⚠️ 返回的是**副本**：调用方拿到后即使改了也不会污染缓存
+     * （`strictManualOrder` 返回布尔没有这个问题，本方法返回对象故必须防御）。
+     */
+    creditWindow(provider: string): CreditWindowSetting | undefined;
+    /**
+     * 写某 provider 的分档窗口并落盘。
+     *
+     * @param setting - `undefined` / 两个字段都 `undefined` ⇒ **删键**（恢复默认）
+     *
+     * ## ⚠️ 三条纪律
+     *
+     * 1. **稀疏表删键**：恢复默认时 `delete`，不写 `{}` / `null` / `0`
+     *    （`0` 是合法值「关掉该档」，不能兼作「未设置」）。
+     * 2. **走 `queueStoreSave()`**：与 `setStrictManualOrder` 同款 ——
+     *    自己 `store.save()` 会与账号/黑名单的写入乱序覆盖。
+     * 3. **先更内存再落盘**：落盘失败不影响本次会话的正确性
+     *    （与 `setPermanentLocked` 同取向）。
+     */
+    setCreditWindow(provider: string, setting: CreditWindowSetting | undefined): Promise<void>;
+    /**
+     * ★★★ **取某 provider 的子代理设置**（2026-11-23）。
+     *
+     * ⚠️ 每次现读，不缓存（与 `preferredRotationFor` 同款）：用户随时可能在面板上改。
+     *
+     * @returns `undefined` = 没配子代理设置 ⇒ 调用方走主代理逻辑（与加本功能之前逐字节相同）
+     */
+    subagentRotationFor(provider: string): SubagentRotationSetting | undefined;
+    /**
+     * 写子代理设置（`undefined` = 清除）。
+     *
+     * ⚠️ **合并语义**：只传 `subagent` 时**不动** `windowDays` / `imminentDays`。
+     * 这是刻意的 —— 用户在「子代理」那块点保存，不该顺带把窗口天数重置。
+     */
+    setSubagentRotation(provider: string, setting: SubagentRotationSetting | undefined): Promise<void>;
+    /**
+     * ★★★ **按 sessionId 反查它属于哪个 provider**（2026-11-24）。
+     *
+     * ## 为什么需要
+     *
+     * `subagent/end` 事件的 payload **只有 `id`**（子代理会话 id），
+     * **没有 provider** —— 而 `recordSubagentEnd(provider, sessionId)` 需要它。
+     *
+     * 分配表的结构是「provider → sessionId → 记录」⇒ 反查要遍历 provider 键。
+     *
+     * ## ⚠️ 为什么允许遍历
+     *
+     * provider 数量是**个位数**（本机 10 家左右），而分配表每个 provider 至多
+     * 128 条 ⇒ 最坏 1280 次键查找，且只在 `subagent/end` 时跑一次
+     * （子代理结束时），不在热路径上。
+     *
+     * @returns 找到的 provider 列表（**理论上 1 个**，但同一 sessionId
+     *   在多家各有一条记录时会是多个 —— 那种情况全部标记，不漏）
+     */
+    providersOfSubagentSession(sessionId: string): string[];
+    /** 取某 provider 的子代理分配表（**只读快照**）。 */
+    subagentAssignmentsFor(provider: string): Readonly<SubagentAssignmentMap>;
+    /** 取单个子代理的分配（热路径：每次 `resolveCredential` 都会问）。 */
+    subagentAssignmentOf(provider: string, sessionId: string | undefined): SubagentAssignment | undefined;
+    /**
+     * 记录一个子代理分配（`subagent/start` 时调）。
+     *
+     * @returns 实际分配的 slot（幂等：已存在则返回原 slot）
+     */
+    recordSubagentStart(provider: string, sessionId: string, parentSessionId: string, now: number): Promise<number>;
+    /** 标记子代理结束（`subagent/end` 时调）。**不清除记录**（见 `markSubagentEnded` 的注释）。 */
+    recordSubagentEnd(provider: string, sessionId: string): Promise<void>;
+    /**
+     * ★ **轮换起点选定那一刻的档位**（S6，2026-11-20）。
+     *
+     * 返回 `undefined` **只有一种含义**：该会话没配起点。
+     *
+     * ## ⚠️ 2026-11-20 收窄：不再有「老数据无快照」这一支
+     *
+     * 用户决定「最彻底：清除已选的起点」⇒ `sanitizePreferredRotation` 会丢弃
+     * 一切没有 `tierAtSelection` 的条目 ⇒ 缓存里**只要有条目，档位必然存在**。
+     * ⇒ 本方法的 `undefined` 现在唯一表示「没设起点」。
+     *
+     * ⚠️ 与 {@link preferredRotationFor} 分开读：后者返回 `accountId`
+     * （消费方定位账号），本方法返回档位枚举。**签名上别造假耦合**，
+     * 将来若两者语义分叉会很难改。
+     *
+     * ⚠️ 每次现读，不缓存（与 `preferredRotationFor` 同款）。
+     */
+    rotationStartTierFor(provider: string, sessionId: string | undefined): RotationStartTier | undefined;
+    /**
+     * 「轮换起点」：某 provider 在某**会话**下指定的起始账号 id。
+     *
+     * `undefined` = 默认起点（不干预）。**只挪起点，不改任何选号策略**。
+     *
+     * ⚠️ 空 `sessionId` 恒返回 `undefined` —— 空串会让「默认」与「某会话」撞成同一个键。
+     * ⚠️ **每次现读，不缓存**：用户随时可能在面板上改。
+     * ⚠️ 返回的 id **可能已失效**（账号被删/停用）：本方法不做存在性校验，
+     *    消费方按「找不到就原样」处理（见 `rotateFromPreferred`）。
+     */
+    preferredRotationFor(provider: string, sessionId: string | undefined): string | undefined;
+    /**
+     * 写入「轮换起点」；`position` 传 `null` = 恢复默认起点。
+     *
+     * @param tierAtSelection - ★ **选定那一刻的档位**（S6，2026-11-20）。
+     *   落盘后用于判断「起点那一档是否已烧完」。`undefined` = 不知道
+     *   （老客户端 / 老数据）⇒ 消费方回落 S5 语义。
+     *
+     * ⚠️ 与 {@link setStrictManualOrder} 同款：走同一条写队列（`queueStoreSave`），
+     * 不能自己 `store.save(...)` —— 那会与账号/黑名单的写入乱序覆盖。
+     * ⚠️ 稀疏表：`null` 时**删键**，整层空了连 provider 层一起删
+     *    （与 `sanitizePreferredRotation`「空层不保留」对称）。
+     */
+    setPreferredRotation(provider: string, sessionId: string, position: number | null, 
+    /**
+     * ★ **选定那一刻的档位**（S6 必填，2026-11-20）。
+     *
+     * ⚠️ `position === null`（恢复默认）时**忽略本参数**；其余情况**必须提供**
+     * —— 没有档位的条目会被 `sanitizePreferredRotation` 丢弃，等于白写。
+     * 故这里的类型是「`position` 非空时必填」，但 TS 无法表达这种依赖，
+     * 运行时兜底：`position !== null && tierAtSelection === undefined` ⇒ 直接 return（不写脏数据）。
+     */
+    tierAtSelection?: RotationStartTier): Promise<void>;
+    /**
+     * ★★★ **读某会话「实际在用」的账号 id**（2026-11-25，纯内存）。
+     *
+     * ## 它解决什么
+     *
+     * 子代理的起点策略要参照「主代理**实际在用**的号」，不是「下拉框选的位次」：
+     * 下拉框选位次 5，但位次 5 的临期烧完后主代理已切到位次 6 ⇒
+     * 子代理必须参照**位次 6**。
+     *
+     * ## ⚠️ 三条语义
+     *
+     * | 情况 | 返回 |
+     * |---|---|
+     * | 该会话发过请求 | 当时选中的账号 id |
+     * | 该会话**没发过**／插件刚重启 | `undefined`（消费方回落 `preferredRotationFor`）|
+     * | `sessionId` 为空 | `undefined`（空串会让「默认」与「某会话」撞成同一个键）|
+     *
+     * ⚠️ **每次现读，不缓存**（与 `preferredRotationFor` 同款）：值随每个请求变化。
+     */
+    activeAccountOf(provider: string, sessionId: string | undefined): string | undefined;
+    /**
+     * ★★★ **记某会话「实际在用」的账号 id**（2026-11-25，纯内存，**不落盘**）。
+     *
+     * ⚠️ **由 `credential-resolver` 在每次选号成功后自动调用** ——
+     * 不是由各 provider 各自配置（那样 24 处调用点必然会漏，实测已有 7 处没有
+     * `reportAccount`）。这是「子代理设置对**全部** provider 生效」的基础设施。
+     *
+     * @param accountId - `undefined` = 清空该会话的记录（本次没选中任何号）。
+     *   ⚠️ 不清空会让过期 id 一直留着，子代理参照一个**早已不用的号**。
+     */
+    setActiveAccount(provider: string, sessionId: string | undefined, accountId: string | undefined): void;
+    /**
+     * ★★★ **写无档位 provider 的子代理起点位次**（2026-11-25，纯内存）。
+     *
+     * 见 {@link subagentStartPositionCache} 的注释 —— 与
+     * `setPreferredRotation` 的差别只有一条：**不要求档位**。
+     */
+    setSubagentStartPosition(provider: string, sessionId: string, position: number): void;
+    /** 读回 {@link setSubagentStartPosition} 写下的位次（1-based）。 */
+    subagentStartPositionOf(provider: string, sessionId: string | undefined): number | undefined;
+    /**
      * 「面板入口」的当前取值：Jet Hub 的唯一入口位置。
      *
      * 缺键语义为 `'sidebar'`「仅侧栏」（见 {@link panelEntryCache}）。
@@ -692,6 +1018,20 @@ export declare class AccountPool {
      * store 层 `sanitizeProviderOrder` 去重/剔除非字符串。
      */
     setProviderOrder(order: string[]): Promise<void>;
+    /**
+     * 「已关闭供应商跟随手动排序」当前是否打开（缺省 `false` = 声明序）。
+     *
+     * 只影响左侧 rail 的「已关闭」组；「供应商开关」弹窗自 2026-10-26 起
+     * **无条件**按 `providerOrder` 排列，不受本开关影响（见 `providerSwitchRows`）。
+     */
+    closedProviderFollowsOrder(): boolean;
+    /**
+     * 打开/关闭「已关闭供应商跟随手动排序」并落盘。
+     *
+     * 与 {@link setProviderOrder} 同约定：只改状态，不通知客户端 —— 开关由用户
+     * 主动切换，切换后客户端以 RPC 回传值为准（不做乐观更新）。
+     */
+    setClosedProviderFollowsOrder(enabled: boolean): Promise<void>;
     /**
      * 当前设置的 MiniMax 国际站 `X-Forwarded-For` 值；`undefined` = 不附头。
      *
@@ -816,9 +1156,33 @@ export declare class AccountPool {
      *
      * @param provider - provider id
      * @param modelIds - 要**追加**进黑名单的 id（已有的关闭项不受影响）
-     * @param closed - 目标关闭意图（`true` 写入 / `false` 删除该键）
+     * @param closed - 目标关闭意图：`true` 写入 / `false` 删除该键 / `'keep'` **不动该键**
+     *
+     * ## ⚠️⚠️ 为什么必须有 `'keep'` 这一态（2026-11-04 真机报障）
+     *
+     * 用户报障：「为什么更新插件后供应商状态会发生变化，比如停用的供应商会被启用」。
+     *
+     * 本方法的第三参原本只有 `true` / `false`，而 `false` 被实现成
+     * **`delete providerClosed[provider]`**（删掉关闭意图）。于是「模型列表屏点一次
+     * 全关」（`model.setAllDisabled` 的 `closeProvider: false` 分支，本意是
+     * 「只关这家的模型、**不碰**供应商开关」）会**把用户先前用「关闭供应商」设下的
+     * 意图一起删掉**：
+     *
+     * ```
+     * ① 用户点「关闭供应商」 ⇒ providerClosed={accio:true} + 全量黑名单   ← 稳定
+     * ② 之后在模型列表屏对同一家点「全关」 ⇒ 删意图 ⇒ providerClosed={}
+     * ③ 插件更新 / 目录变长 ⇒ 派生判据 disabled!==total ⇒ 翻回「启用」
+     * ```
+     *
+     * 实测现场：用户的 `providerClosed` 只剩 `{accio:true}`，其余靠「关闭供应商」
+     * 关过的全都不见了 —— 它们在后续的「全关」里被静默删除。
+     *
+     * ⇒ `false` 只该由「打开供应商」路径使用（`provider.setEnabled(true)` 走
+     * `clearModelsWithProviderClosed`，语义确实是「清掉意图」）；**模型级的批量
+     * 关闭**必须传 `'keep'`：它既不该写意图（那会把整家关掉），也**不该删意图**
+     * （那会让用户先前设下的关闭状态失效）。
      */
-    writeModelsWithProviderClosed(provider: string, modelIds: readonly string[], closed: boolean): Promise<void>;
+    writeModelsWithProviderClosed(provider: string, modelIds: readonly string[], closed: boolean | 'keep'): Promise<void>;
     /**
      * 一次性**清空**某 provider 的黑名单**并**清除「关闭意图」并落盘**一次**
      *（Gitee issue IKP8OF，「打开供应商」专用）。
@@ -879,6 +1243,14 @@ export declare class AccountPool {
      * 「键存在且为 true 即锁定」。
      */
     setPermanentLocked(provider: string, locked: boolean): Promise<void>;
+    /**
+     * 直接读一次权威文档（不触碰内存表、不做迁移）。
+     *
+     * 存在的唯一理由是 `setPermanentLocked` 的写前合并；读失败返回空表 ——
+     * 合并语义下「读不到 = 没有别人的键可保留」，比抛错让按钮失败更合适
+     * （真正的落盘保护在 `FileLockStore`：损坏时回落 `.bak`）。
+     */
+    private reloadLocksFromDisk;
     /**
      * 落盘锁定表：先写**权威**（独立文档），再同步**镜像**（state.json）。
      *
@@ -1096,9 +1468,14 @@ export declare class AccountPool {
      * @param provider - provider id（如 `zcode`）。
      * @param field - 凭据里用作身份判据的字段名（如 `user_id`）。
      * @param identity - 要比对的值（空串直接返回 `''`，调用方据空串放弃去重）。
+     * @param excludeAccountId - 可选：跳过这个账号 id。
+     *   ⚠️ **登录后判重的调用点必须传本次新建的占位 id**：新条目的凭据在查重
+     *   **之前**就已写入，不排除它会「自己匹配自己」，而本方法只返回**第一个**
+     *   匹配 ⇒ 判重是否成立取决于条目顺序（一次拖动排序就静默失效，2026-11-03
+     *   对抗审计实测：新条目被重排到前面后两条同账号卡片都保持启用）。
      * @returns 匹配到的账号 id；无匹配返回空串。
      */
-    findAccountIdByIdentityField(provider: string, field: string, identity: string): Promise<string>;
+    findAccountIdByIdentityField(provider: string, field: string, identity: string, excludeAccountId?: string): Promise<string>;
     /** 按 id 查找账号条目（含已停用账号）。 */
     findAccount(id: string): ProviderAccountEntry | undefined;
     /** 列出某 provider 的全部账号（含已停用），供「重测所有 / 重置所有」使用。 */
@@ -1130,6 +1507,42 @@ export declare class AccountPool {
      */
     hasLoggedInAccount(provider: string): Promise<boolean>;
     /**
+     * ★★★ **该 provider 是否有「已登录**且启用**」的账号**（2026-11-20，真实启动卡顿修复）。
+     *
+     * ## 它与 {@link hasLoggedInAccount} 的唯一差别：**看 `enabled`**
+     *
+     * | 方法 | 判据 | 用途 |
+     * |---|---|---|
+     * | `hasLoggedInAccount` | 凭据可解析（**不看 enabled**）| 目录**展示**门控（既有语义，**不要改它**）|
+     * | **本方法** | 凭据可解析 **且** `enabled !== false` | 判断「这个 provider 值不值得为它拉目录」|
+     *
+     * ## 为什么必须新增而不是改 `hasLoggedInAccount`
+     *
+     * `hasLoggedInAccount` 刻意不看 `enabled`，理由写在它的注释里：
+     * 「停用只应影响自动选号，与是否已登录无关」（与续期调度器同一条约定）。
+     * 那条语义是**对的**，不能动。
+     *
+     * 但**目录拉取**是另一回事：一个被用户**主动停用**的 provider，其目录
+     * 拉下来也没人看，却要付真实代价 —— 实测（本机）：
+     *
+     * ```
+     * cline: 账号已停用但凭据还在 ⇒ 通过 hasLoggedInAccount 门控
+     *        ⇒ 真的去拉「两个端点 + models.dev」
+     *        ⇒ models.dev 实测 25 秒超时、MODELS_DEV_TIMEOUT_MS=90s、重试 3 次
+     *        ⇒ 首屏被拖到 60 秒+
+     * ```
+     *
+     * ⇒ 目录拉取的判据应当比「展示」更严：**停用的 provider 不拉目录**。
+     *
+     * ⚠️ **不影响**「停用账号也能测试/重测」那条既有能力 —— 那些路径走的是
+     * `resolveCredentialForAccount`（按 id 显式探测），与本方法无关。
+     *
+     * ⚠️ 无账号 / 全部停用 ⇒ `false`；读凭据异常 ⇒ 保守返回 `true`
+     *（宁可多拉一次，也不要让目录因一次读取抖动而消失 —— 与
+     * `providerCatalogVisible` 的保守方向一致）。
+     */
+    hasEnabledLoggedInAccount(provider: string): Promise<boolean>;
+    /**
      * 按账号 id 解析凭据（**不检查 enabled**）。
      *
      * 限流重测必须能对已停用账号发请求（用户明确要求"停用的账号也能发送"），
@@ -1146,6 +1559,34 @@ export declare class AccountPool {
      * @returns 实际清除的标记数。
      */
     clearModelRateLimits(accountId: string, modelIds?: readonly string[]): Promise<number>;
+    /**
+     * 记账：该账号**被上游策略封禁**（Gitee issue IKS2MV）。
+     *
+     * 与 {@link updateModelRateLimit} 的**分工**（别合并）：
+     * - 限流 = 单个模型、会自己好、有明确重置时刻 ⇒ 写 `modelRateLimits` 那本账；
+     * - 封禁 = 整个账号、只能重新登录 / 人工解封、上游**不给时刻** ⇒ 写本方法。
+     *
+     * 调用点在 `buddy-adapter.ts` 的 `markPolicyBlockedAccount`（6 处 11140 命中）。
+     * 那里**同时**保留 30 分钟逐模型冷却 —— 那个解决「本轮别反复重撞」，
+     * 与「状态展示 / 账号级排除」是两件事（issue 作者明确要求不要动冷却）。
+     *
+     * ⚠️ `policyBlockedAtMs` 取**首次**观测时刻（幂等）：用户排查时最需要知道
+     * 「什么时候开始被封的」，反复写入会把那一刻冲掉。
+     */
+    markAccountPolicyBlocked(accountId: string, message?: string): Promise<void>;
+    /**
+     * 清除封号标记。
+     *
+     * 三个调用点（与 `ProviderAccountEntry.policyBlockedAtMs` 的注释一一对应）：
+     * 实测成功（`account.retest` 的「全部标记模型都通过」判据）、
+     * 用户手动重置（`account.reset` / `account.resetAll`）、账号删除（随条目一起没了）。
+     *
+     * ⚠️ **不含 `account.test`**：它只测一个模型（且优先挑最老的那个限流键），
+     * 判据强度不足以证明「账号没被封」（2026-11-01 对抗审计实测会洗白）。
+     *
+     * @returns 是否真的清掉了一条标记（没有标记时 `false`，调用方可据此决定要不要写日志）。
+     */
+    clearAccountPolicyBlocked(accountId: string): Promise<boolean>;
     /**
      * 获取指定 provider + 模型的下一个可用账号。
      *
@@ -1202,10 +1643,80 @@ export declare class AccountPool {
      * 还有测试桩与 `ResolverPool` 这类结构化替身，去掉默认值会让它们全部编译失败，
      * 而它们本就不关心具体形状。
      */
-    getAvailableAccount<TCredential = CodeArtsCredential | BuddyCredential>(provider: string, modelId: string, excludeAccountIds?: ReadonlySet<string>): Promise<{
+    getAvailableAccount<TCredential = CodeArtsCredential | BuddyCredential>(provider: string, modelId: string, excludeAccountIds?: ReadonlySet<string>, 
+    /**
+     * 「轮换起点」：本会话指定的起始账号 id（可选；`undefined` = 默认起点）。
+     *
+     * ⚠️ **只旋转，不增删** —— 它不可用时仍会选中别的号（`tried` 循环照旧）。
+     * ⚠️ 本路径**没有余额档位**（候选已过 enabled / 封禁 / 限流）⇒ 纯旋转即可。
+     */
+    rotationStartId?: string): Promise<{
         entry: ProviderAccountEntry;
         credential: TCredential;
     } | null>;
+    /**
+     * 按 **sessionId** 选号（ZCode 专用，2026-10-30 用户要求）。
+     *
+     * - `sessionId` 非空：用 rendezvous 哈希把同一会话**稳定映射**到同一个候选
+     *   账号（会话亲和），不同会话自动分散到不同账号；账号集合变化时只迁移
+     *   原本落在该账号上的会话。
+     * - `sessionId` 为空/未传：随机洗牌后取第一个可用账号（本地 OpenAI 网关等
+     *   不带 DSH 会话标识的请求，随机均衡）。
+     *
+     * ⚠️ 本方法**刻意覆盖手动顺序** —— 这是 ZCode 用户明确要求的负载均衡语义。
+     * 其余 provider 继续走 {@link getAvailableAccount}（手动顺序优先），不受影响。
+     *
+     * `excludeAccountIds` 与 {@link getAvailableAccount} 同义：请求级换号时
+     * 排除刚失败的账号，避免拿回同一个。
+     */
+    getAvailableAccountForSession<TCredential = CodeArtsCredential | BuddyCredential>(provider: string, modelId: string, sessionId?: string, excludeAccountIds?: ReadonlySet<string>): Promise<{
+        entry: ProviderAccountEntry;
+        credential: TCredential;
+    } | null>;
+    /**
+     * 把**外部已经选好的**候选序列按会话亲和 + 溢出均衡重排（纯排序，不取凭据）。
+     *
+     * 用途：槽制 provider（marvis，2026-11-17 用户要求「11 个号要真轮流分担」）
+     * 的候选是接线层自己拼的（凭据要解析成 `MarvisCredential` 并塞进请求头），
+     * 没法复用 {@link getAvailableAccountForSession} 的「取第一个」语义 —— 它需要
+     * 的是**完整有序序列**，因为适配器要在一轮里按序换号重发。
+     *
+     * 排序语义与 {@link getAvailableAccountForSession} **完全一致**（同一份
+     * `rankAccountsBySessionWithOverflow` + 同一份 {@link sessionLoadIndex} 兜底），
+     * 差别只在「返回全部」而不是「返回第一个」：
+     * - `sessionId` 非空 ⇒ rendezvous 哈希亲和 + 达阈值账号沉底；
+     * - `sessionId` 空/未传 ⇒ 按传入顺序原样返回（**不洗牌**：调用方若是槽制接线层，
+     *   原样返回才等于「手动顺序优先」的既有语义；要不要随机由调用方决定）。
+     *
+     * ⚠️ 与 {@link getAvailableAccountForSession} 的区别：本方法**不做**候选过滤
+     * （`enabled` / 封禁 / 模型限流）—— 那是调用方的事（marvis 接线层已经滤过
+     * 一遍，含 `modelRateLimits`）。这里只负责**顺序**。
+     */
+    orderAccountsForSession<T extends {
+        readonly id: string;
+    }>(provider: string, accounts: readonly T[], sessionId?: string): T[];
+    /**
+     * 今日账号负载索引（`provider` 维度）；任何读取异常都退化为**空表**。
+     *
+     * 抽成方法是为了让「失败兜底」只有一份实现（`getAvailableAccountForSession`
+     * / `orderAccountsForSession` 与将来的调用点共用），也让单测能单独验证兜底语义
+     * （见 `tests/unit/session-balance.spec.ts` 的「账本读取抛错」用例）。
+     */
+    private sessionLoadIndex;
+    /**
+     * 选号候选：`provider` + `enabled` + 不在 `excludeAccountIds` + 目标模型未限流。
+     *
+     * 与 {@link getAvailableAccount} / {@link getAvailableAccountForSession} 共用，
+     * 避免同一判据出现两份实现（两份必然漂移）。
+     */
+    private candidateAccounts;
+    /**
+     * 按给定顺序逐个解析凭据，返回第一个可用账号；坏的跳过并记录原因。
+     *
+     * 抽成私有方法是为了让「手动顺序」与「sessionId / 随机顺序」共用**同一份**
+     * 凭据解析与日志语义 —— 否则两条选号路径对「凭据损坏」的处理会分叉。
+     */
+    private resolveFirstCredential;
     /**
      * 取某 provider **全部启用账号**的凭据（按手动顺序）。
      *

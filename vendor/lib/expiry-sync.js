@@ -1,4 +1,22 @@
 import { REFRESH_LEAD_MS } from './refresh.js';
+/**
+ * 「保活续期」的最大闲置时长：距上次刷新超过它就必须发一次续期请求。
+ *
+ * ## 为什么是 7 天（而不是 issue #124 建议的 3~7 天中位数、或 TTL 的比例）
+ *
+ * 上游**没有**下发 `refresh_token` 的闲置窗口（issue 作者拿不到、我也拿不到），
+ * 所以这个值只能是**下界估计**，取值方向必须偏保守：
+ * - **取得太长**：refresh_token 仍可能在窗口外被作废（本缺陷原样复发）；
+ * - **取得太短**：每次续期都消耗/重签一次 refresh_token，而对一次性 token 的
+ *   渠道这会**提前报废**（本仓 2026-10-27 两次同型事故，见 `shouldRefreshNow` 注释）。
+ *
+ * 7 天对已知最紧的一批（access TTL 28 天）意味着**每 7 天一次**，安全余量 4 倍；
+ * 对 60 天那批是 8~9 次/周期 —— 都在「不会把 token 烧掉」的量级。
+ *
+ * ⚠️ 一旦上游给出更具体的闲置时长（issue 里已请报障者补响应原文），
+ *    只改这一个常量即可。
+ */
+export const KEEPALIVE_MAX_IDLE_MS = 7 * 24 * 60 * 60 * 1000;
 /** 容差：毫秒时间戳来自 JWT 的秒级 `exp`，换算后可能有 1 秒内的舍入。 */
 const EXPIRY_TOLERANCE_MS = 1000;
 /**
@@ -50,6 +68,22 @@ export function shouldRefreshNowWithRefreshExpiry(params) {
     // 主腿：access 进入 lead 窗口（含已过期 / 读不到）。
     if (shouldRefreshNow(params.expiresAtMs, nowMs))
         return true;
+    // 保活腿：距上次刷新超过窗口 ⇒ 主动续一次（让 refresh_token 保持活性）。
+    // ⚠️ 读不到 `iat` 就**放弃这条腿**（fail-open 到旧行为）—— fail-closed 会让
+    //    所有解不出 JWT 的凭据每 30 分钟被无谓刷一次，正是 `REFRESH_LEAD_MS`
+    //    那次事故的形态。
+    const issuedAtMs = params.issuedAtMs;
+    const keepAliveMaxIdleMs = params.keepAliveMaxIdleMs ?? KEEPALIVE_MAX_IDLE_MS;
+    // ⚠️ `keepAliveMaxIdleMs > 0` 是**必需**守卫（正向审计 P3-2）：传 0 或负数会让
+    //    `nowMs - issuedAtMs >= 0` 恒真 ⇒ 每 30 分钟一轮都真发续期请求 ⇒ 一次性
+    //    refresh_token 被白烧（2026-10-27 两次同型事故）。非正值一律当「关掉这条腿」。
+    if (issuedAtMs !== undefined
+        && Number.isFinite(issuedAtMs)
+        && Number.isFinite(keepAliveMaxIdleMs)
+        && keepAliveMaxIdleMs > 0
+        && nowMs - issuedAtMs >= keepAliveMaxIdleMs) {
+        return true;
+    }
     // refresh 这条腿：读不到就**放弃这条腿**（fail-open 到「按 access 判」）。
     const r = params.refreshExpiresAtMs;
     if (r === undefined || !Number.isFinite(r))
@@ -124,6 +158,10 @@ export async function refreshAccountWithReconcile(params) {
     if (!shouldRefreshNowWithRefreshExpiry({
         expiresAtMs: expiresAt,
         refreshExpiresAtMs: accessors.refreshExpiresAtOf?.(credential),
+        issuedAtMs: accessors.issuedAtOf?.(credential),
+        ...params.keepAliveMaxIdleMs === undefined
+            ? {}
+            : { keepAliveMaxIdleMs: params.keepAliveMaxIdleMs },
     })) {
         // 凭据仍在有效期内：只把池值对账，不发请求。
         await syncAccountExpiry({
@@ -144,7 +182,69 @@ export async function refreshAccountWithReconcile(params) {
     if (refreshed === undefined) {
         throw new Error(`${tag} 续期响应缺少访问令牌，凭据未更新`);
     }
-    await save(refreshed);
+    /**
+     * ⚠️⚠️ **`save()` 失败 = 凭据已死，必须报终态**（真实缺陷，2026-10-27）。
+     *
+     * ## 为什么不能像以前那样让它当普通异常冒泡
+     *
+     * `refresh()` 成功意味着**服务端已经把旧的一次性 token 消耗掉并签发了新的**
+     * （codearts / officeace 的 refresh_token 都是一次性的）。此时若 `save()`
+     * 失败，新凭据只有一个内存引用、随调用栈一起消失 ⇒ **本地永久停留在那份
+     * 已被消耗的旧 token 上**。
+     *
+     * 旧实现让这个异常直接冒泡，调用方（`refreshAll` 的 catch）把它当**非终态**
+     * 处理：只记一条 warn、不标 `refreshable:false`、下一轮继续用同一份死 token
+     * 去兑换 ⇒ 服务端如实回 `STS5.1806 the refresh token has been used`
+     * ⇒ 每轮失败一次、日志被 `terminalWarned` 去重、面板照常显示「自动续期」。
+     *
+     * 实测（2026-10-27 两次独立事故）：
+     * - 时间线：16:58 续期成功落盘 → 17:58 那轮「兑换成功但 `.credentials.yaml`
+     *   **零写入**」 → 18:23 池值被标 false → 18:30 实测 STS5.1806；
+     * - 上一版「判终态前重读凭据」的防护**救不了它**：磁盘上的 `refresh_token`
+     *   与刚用过的那份**完全相同**（因为没写进去），条件不成立。
+     *
+     * ⇒ 必须抛**终态错误**，让调用方走「需重新登录」分支。
+     *
+     * ## ⚠️⚠️ 终态错误的**类型必须由调用方给**（PR159 首版缺陷，2026-10-28 修）
+     *
+     * 首版让本模块 `import { RefreshTokenExpiredError } from './oauth.js'`
+     * （codearts 的类），注释声称「各家 `refreshAll` 都按
+     * `instanceof RefreshTokenExpiredError` 判终态 ⇒ **九家同时受益**」。
+     * **这句不成立**：每家都有**自己的**同名类（buddy 用 `buddy-oauth.ts` 的、
+     * trae / qoder / cline / lobsterai 各自在 auth 文件里定义、gemini 是
+     * `GeminiRefreshTokenExpiredError`、minimax 是 `MinimaxRefreshTokenExpiredError`、
+     * accio 是 `AccioRefreshTokenExpiredError`），跨模块 `instanceof` **恒为 false**
+     * ⇒ 另外 8 家仍落「非终态」分支，账号照样静默死 —— 正是本修复要治的病。
+     *
+     * 另一种写法（本模块自定义一个中立类）同样不行：它不属于任何一家的判据。
+     * ⇒ 只能由调用方把自己的类**注入**进来（`makeTerminalError`）。
+     *
+     * ## 为什么该参数是**必填**而不是可选带默认值
+     *
+     * 可选 + 默认 = 「漏接线」是**静默**的（退回普通 Error ⇒ 又变回静默死号），
+     * 正是本缺陷的形态。必填 ⇒ 任何新增的调用点漏传都会在 `tsc --noEmit` 变红，
+     * 不依赖人记得。实测接线点：九家、共 10 处（gemini 有两处）。
+     *
+     * ⚠️ `save()` 抛的是**存储层**错误（权限/磁盘满/序列化），不是网络错误，
+     * 且此刻服务端票据已消耗 ⇒ 重试无意义，**不属可自愈类**。
+     */
+    try {
+        await save(refreshed);
+    }
+    catch (error) {
+        // ⚠️ 这条 warn 在**抛终态之前**单独记一次：调用方的终态分支会把它归成
+        //    「refresh_token 已失效」，而真正的原因是**落盘失败**——两者对该怎么
+        //    处置的答案相同（重新登录），但排查时要能一眼分清是谁的锅。
+        //    实测（2026-10-27）当时的日志只有「续期失败：<存储错误>」一条，
+        //    与「服务端拒绝」同形，导致定位多花了几十分钟。
+        params.warn?.(`${tag} 账号 ${accountId} 续期**已成功但落盘失败**（${provider}）：`
+            + `${error instanceof Error ? error.message : String(error)}`
+            + ` ⇒ refresh_token 已在服务端被消耗，本地凭据已失效，需重新登录`);
+        throw params.makeTerminalError(`${tag} 账号 ${accountId} 续期成功但**新凭据落盘失败**：`
+            + `${provider} 的 refresh_token 是一次性的，服务端那份已被消耗，`
+            + `本地仍停留在旧 token 上，继续重试只会得到「已被使用」⇒ 必须重新登录。`
+            + `落盘错误：${error instanceof Error ? error.message : String(error)}`);
+    }
     await syncAccountExpiry({
         pool,
         provider,

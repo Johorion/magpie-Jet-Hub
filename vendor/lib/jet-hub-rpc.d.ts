@@ -9,11 +9,19 @@
  *           account.test / account.reset / account.resetAll / login.poll /
  *           credits.status / credits.claimAll / credits.balances /
  *           model.list / model.setDisabled /
+ *           promotion.candidates（★ 全部渠道的未决活动候选，供模型选择器那行的
+ *           悬停；`single` 槽的占位者一次取全，见该 case 的三条判据）/
  *           captcha.demand / captcha.carrierUrl / captcha.contribute（内部载体，
  *           载体页见 src/zcode-carrier-page.ts 与 src/captcha-carrier-server.ts）/
  *           backup.export / backup.import / backup.status /
  *           nativeSearch.getEnabled / nativeSearch.setEnabled /
+ *           loginPreferences.getEnabled / loginPreferences.setEnabled（新建账号
+ *           时是否自动打开浏览器授权页；关闭后改为复制链接）/
+ *           sessionBalance.getEnabled / sessionBalance.setEnabled /
  *           panelEntry.get / panelEntry.set /
+ *           resume.getState / resume.setArmed / resume.setEnabled /
+ *           resume.fireNow / resume.forget（限流中断后的「解禁再继续」，
+ *           状态在 `src/rate-limit-resume.ts` 的模块级单例上）/
  * 另有一条 GET 路由 `/api/jet-hub/captcha-carrier`：渲染内部载体的载体页
  * （⚠ 手工诊断用；guest 加载不到它，见该路由注释里的主进程取证）。
  */
@@ -27,6 +35,7 @@ import type { LobsteraiAuth } from './lobsterai-auth.js';
 import type { QoderAuth } from './qoder-auth.js';
 import type { TraeAuth } from './trae-auth.js';
 import type { ClineAuth } from './cline-auth.js';
+import type { PromotionCandidateRow } from './promotion-tooltip.js';
 import type { LoomyAuth } from './loomy-auth.js';
 import type { RaccoonAuth } from './raccoon-auth.js';
 import type { ZcodeAuth } from './zcode-auth.js';
@@ -40,34 +49,22 @@ type OfficeAceAuth = typeof OfficeAceAuthModule;
 import type { AccioAuth } from './accio-auth.js';
 import type { AutoclawAuth } from './autoclaw-auth.js';
 import type { ModelscopeAuth } from './modelscope-auth.js';
+import type { QiniuAuth } from './qiniu-auth.js';
+import type { MonkeycodeAuth } from './monkeycode-auth.js';
+import type { AgnescodeAuth } from './agnescode-auth.js';
 import { type AstudioAuth } from './astudio-auth.js';
+import { type MagicrewAuth } from './magicrew-auth.js';
+import { type MarvisAuth } from './marvis-auth.js';
 import type { CodelyAuth } from './codely-auth-service.js';
+import type { StaleBalanceReading } from './balance-cache.js';
 import type { BuddyCredential } from './buddy.js';
 import { type CheckinStatus, type ClaimOutcome, type CreditBalance } from './credits.js';
 import { type BuddyProduct } from './product.js';
 import { collectBuddyGrowth } from './buddy-growth.js';
-/**
- * ⚠️ **`collectBuddyGrowth` 已搬到 `src/buddy-growth.ts`**（2026-10-08 Task 4），
- * 并在此**原样再导出**以保持既有调用点与用例的 import 路径不变。
- *
- * 搬家的理由（不是洁癖）：它是 `credits.afterClaim` 的实现，而 `afterClaim`
- * 由 `src/provider-credits.ts` 的能力表提供。留在本文件会让那张表必须 import
- * 本文件 ⇒ `provider-credits.ts ⇄ jet-hub-rpc.ts` **循环 import**（本文件已经
- * import 前者）。搬到 `buddy-growth.ts` 后依赖是单向的：
- * `jet-hub-rpc.ts` → `provider-credits.ts` → `buddy-growth.ts`。
- *
- * ⚠️ **本再导出是过渡形态**，不是接口：新代码应直接从 `buddy-growth.js` 取。
- * 它由 `tests/unit/buddy-growth.spec.ts` 的 import 覆盖（唯一的生产消费者是
- * `src/provider-credits.ts`，它**直接从 `buddy-growth.js` 取**，不经过本文件）。
- *
- * ⚠️ **2026-10-08 修正（Task 4 复审 Finding 1）**：本 import 原先还捎带了一个
- * 成长引擎的**死 import**（本文件零调用），本条注释一度把它写成「本文件与成长
- * 引擎的接缝」—— 那会让「谁调用成长引擎」这个问题在本文件里得到一个**假答案**。
- * 现已删除该名字，并改正本注释：本文件**不持有**任何成长引擎入口，成长任务的
- * 唯一生产入口是 `provider-credits.ts` 的 `afterClaim`（由 `credits.claimAll`
- * 消费）。别再回到这里找。
- */
 export { collectBuddyGrowth };
+import type { BaizhiAuth } from './baizhi-auth.js';
+import type { TodayAuth } from './today-auth.js';
+import type { QurworkAuth } from './qurwork-auth.js';
 import type { ProviderAccountEntry, RpcCreditsStatusResponse, RpcCreditsClaimAllResponse, RpcBuddyGrowthAccountResult, RpcCreditsClaimSummary, RpcCreditsBalanceExtra, RpcCreditsBalancesResponse, CatalogHealth } from './types.js';
 /** Jet Hub RPC API 路径 */
 export declare const JET_HUB_API_PATH = "/api/jet-hub";
@@ -271,7 +268,7 @@ export interface CreditsEndpointDeps<TCredential = BuddyCredential, TProduct = B
         value: string;
     } | undefined>;
     /** 查询签到状态；默认使用真实的 fetchCheckinStatus。 */
-    fetchStatus?: (credential: TCredential, product: TProduct) => Promise<CheckinStatus | null>;
+    fetchStatus?: (credential: TCredential, product: TProduct, accountId?: string) => Promise<CheckinStatus | null>;
     /**
      * `collectCreditsStatus` 的**并发度**；默认 3。
      *
@@ -328,11 +325,16 @@ export interface CreditsEndpointDeps<TCredential = BuddyCredential, TProduct = B
      * - **永不抛**：抽奖是不可逆写操作且会因「今日已参与 / 窗口外 / 无资格」失败，
      *   那些都**不是**签到失败（本仓库有两轮「登录成功却因记账失败被报成失败」事故史）。
      *
-     * ⚠️ 只有 trae 注入；其余 provider 不传 ⇒ 行为逐字不变。
+     * ⚠️ 目前有两家注入：`trae`（抽奖）与 `workbuddy` 国际版（活跃上报）。
+     * ⚠️ **第四参 `outcome` 是必需的**（PR #87 审计 P1-1/P1-2）：接线层要是只映射
+     * 前三个参数，实现里两种结局（`inactive` / `failed`）与两种执行
+     * （`claimed` / `already-claimed`）行为会**逐字相同** —— 领取失败照样产生
+     * 用户可见副作用（在人家账号里建会话），而且日志零字，结构上查不出来。
+     * 其余 provider 不传 ⇒ 行为逐字不变。
      */
     afterClaimNote?: (credential: TCredential, product: TProduct, entry: ProviderAccountEntry, outcome: ClaimOutcome) => Promise<string | undefined>;
     /** 查询积分余额；默认使用真实的 fetchCreditBalance。 */
-    fetchBalance?: (credential: TCredential, product: TProduct) => Promise<CreditBalance | null>;
+    fetchBalance?: (credential: TCredential, product: TProduct, accountId?: string) => Promise<CreditBalance | null>;
     /**
      * 余额查询的**带原因**版本（优先于 {@link fetchBalance}）。
      *
@@ -390,15 +392,15 @@ export interface CreditsEndpointDeps<TCredential = BuddyCredential, TProduct = B
      * @param force - `true` 时跳过缓存（含兼顶），强制回源 —— 面板「刷新」按钮。
      * @returns 读数（成功/兼顶旧值都可能）；`undefined` ⇒ **本次没有可用的缓存读数**，
      *   调用方**照常发请求**（折叠的可用性不得依赖缓存是否接线）。
+     *
+     * ⚠️ **`balance: null` 是「确定失败」不是「没读到」**（2026-12-12 独立对抗审计 P1-3）：
+     *   `force` 下 `readStale` 已经回源过一次，失败读数原样交回来（见 `cachedBalanceOf`）
+     *   ⇒ 调用方**不得**再回源一次（否则上游抖动时每个账号打两次上游）。
+     *   判据是 `undefined` 与否，**不是** `balance` 是否为空。
      */
     readCachedBalance?: (accountId: string, options: {
         force?: boolean;
-    }) => Promise<{
-        balance: CreditBalance;
-        stale: boolean;
-        at: number;
-        error?: string;
-    } | undefined>;
+    }) => Promise<CachedCreditBalance | undefined>;
     /**
      * 载荷里的 `force`（面板「刷新积分」按钮）。
      *
@@ -488,6 +490,53 @@ export declare const MAX_CREDITS_STATUS_CONCURRENCY = 8;
  */
 export declare function resolveCreditsStatusConcurrency(raw: unknown, accountCount: number): number;
 /**
+ * ★★★ **校验「子代理专属模型 + 思考强度」是否真实可用**（2026-11-24）。
+ *
+ * ## 为什么必须是**导出的纯函数**（上游原话）
+ *
+ * > 「`subagent/model-validation` 的用例是**纯源码文本**，`if (false)` 注入仍 6/6 绿。」
+ *
+ * 我第一版把这段校验写在 `credits.window.set` 的 `case` 体里，用例只能在源码里
+ * 找字符串 —— 而 `if (false && …)` 短路后**字面量仍在**，断言照样绿。
+ *
+ * ⇒ 抽成本函数后，用例可以**直接调用**它并断言返回值。
+ *
+ * ## 校验三条（判据与 `credits.window.models` 下拉框**同源**）
+ *
+ * | 判据 | 来源 |
+ * |---|---|
+ * | 模型存在且**已启用** | `listEnabledModelIds()`（= `llm.listModels` − 黑名单）|
+ * | 思考档位属于该模型 | `listEffortsOf(model)` |
+ *
+ * ## ⚠️ 两条刻意的宽容（**不是漏洞**）
+ *
+ * | 情况 | 行为 | 理由 |
+ * |---|---|---|
+ * | 目录读不到（离线 / 适配器未就绪）| **跳过**存在性校验 | 宁可接受一个可能过期的 id，也不要让离线环境完全无法保存 |
+ * | 模型**没声明档位**（`efforts` 为空）| **跳过**档位校验 | 那种模型配 `reasoningEffort` 本来就不会被用（`select()` 忽略）|
+ *
+ * ⚠️ 注意「跳过」的表示是 **`undefined`**，不是 `[]` ——
+ *    `[]` 会让 `includes()` 恒 false ⇒ **离线时所有保存都被拒**（我第一版就写错过）。
+ *
+ * @returns `undefined` = 通过；字符串 = 拒绝原因（调用方回 `bad-request`）
+ */
+export declare function validateSubagentModelChoice(input: {
+    /** 用户配置的模型 id（调用方已保证是非空字符串）。 */
+    readonly model: string;
+    /** 用户配置的思考档位（可选）。 */
+    readonly reasoningEffort?: string;
+    /**
+     * 该渠道**已启用**的模型 id 列表。
+     * `undefined` = 目录读不到 ⇒ 跳过存在性校验。
+     */
+    readonly listEnabledModelIds: () => Promise<readonly string[] | undefined>;
+    /**
+     * 某模型的合法思考档位 id 列表。
+     * `undefined` = 解析失败 ⇒ 跳过档位校验。
+     */
+    readonly listEffortsOf: (modelId: string) => Promise<readonly string[] | undefined>;
+}): Promise<string | undefined>;
+/**
  * 逐账号收集签到状态（**有限并发**，默认 3；见函数体内 `concurrency` 的说明）。
  *
  * ⚠️ **原实现是纯串行**，注释写「顺序执行，避免并发触发风控」。2026-10-22 改成
@@ -526,6 +575,76 @@ export declare function collectClaimResults<TCredential = BuddyCredential, TProd
  * 凭据解析同样位于每个账号自己的 try 之内：单个账号的凭据缺失/损坏/名称非法
  * 都不会冒泡中断整批。
  */
+/**
+ * 共享缓存的读数为 {@link CreditsEndpointDeps.readCachedBalance} 的投影结果。
+ *
+ * `balance: null` 是**新增**的一格：`force` 下本次回源**确定失败**（不是「缓存未命中」），
+ * 见 {@link cachedBalanceOf}。
+ */
+export interface CachedCreditBalance {
+    /** 折叠后的余额；`null` = 这次确定查不到（只有 `force` 的失败读数会给出这一格）。 */
+    balance: CreditBalance | null;
+    /** 该值是否来自上一次的缓存（`true` = 陈旧）。 */
+    stale: boolean;
+    /** 值本身取到的时刻（毫秒）。 */
+    at: number;
+    /** 失败原因（人话）；成功时为 `undefined`。 */
+    error?: string;
+}
+/**
+ * ★★ 把共享缓存读数投影成端点的「缓存命中」结果
+ *（2026-12-12 独立对抗审计 P1-3）。
+ *
+ * ## 缺陷（探针实测 `fetchCount = 2/账号`）
+ *
+ * 原实现只判 `reading.value === undefined` ⇒ 直接 `return undefined`，而
+ * `collectCreditBalances` 把 `undefined` 读成「**缓存未命中**」⇒ 回退到
+ * `fetchBalance` **再查一次上游**。
+ *
+ * 但 `force: true` 下 `readStale` **已经替我们回源过一次**（它绕开内存与磁盘、
+ * 直接 `cache.get({ force: true })`）⇒ 此刻的 `error` 是「本次真实失败」，
+ * 不是一个可以「再试一次就有」的空档。结果就是：上游 503 时**每个账号打两次
+ * 上游**，而 PR #242 之后每次签到都会走到这条强刷路径 ⇒ 抖动直接翻倍。
+ *
+ * ## 判据：只在 `forced && error` 时把失败读数原样交出去
+ *
+ * | 情形 | 返回 |
+ * |---|---|
+ * | 有 `value`（新鲜 / 磁盘 / 兼顶）| 折叠成 `{ balance, stale, at, error? }` |
+ * | `force` 且**有 `error`** | `{ balance: null, stale: true, at, error }` ⇒ 调用方**不得**再回源 |
+ * | 其余（无值、非 force）| `undefined`（保持既有「缓存未命中 ⇒ 回源」语义） |
+ *
+ * ⚠️ **非 force 路径与成功路径逐字节不变**：这是本条审计的硬约束 ——
+ *    `readStale` 在非 force 下的 `undefined` 仍可能意味着「上游失败且无旧值」，
+ *    但那里保持原样（回源重试一次是既有且有益的行为，不在本条修法范围内）。
+ */
+export declare function cachedBalanceOf(reading: StaleBalanceReading | undefined, forced: boolean): CachedCreditBalance | undefined;
+/** `handleMethod` 的最小形状（只为让本工厂可脱离 connection 上下文单测）。 */
+type MethodDispatcher = (method: string, payload: unknown) => Promise<unknown>;
+/**
+ * ★★ 自动签到后的**余额强刷**（2026-12-12 独立对抗审计 P2，issue #241 的另一半）。
+ *
+ * ## 为什么是「调同一个端点」而不是另写一份刷新
+ *
+ * 手动一键签到走的是客户端 → `credits.balances` + `{ force: true, afterMutation: true }`：
+ * `afterMutation` 屏障（先等领取前已在飞的查询结束）与 `force` 强刷全在端点里。
+ * 自动签到在**宿主侧**执行（同一进程、同一份共享余额缓存），故这里直接调
+ * **同一个**端点、带**同样的**载荷 —— 零复制，两条路的语义不可能漂移。
+ *
+ * ## 失败与超时纪律（为什么必须自己兜底）
+ *
+ * - `handleMethod` 的第三个形参在现实现里**未被使用**（命名 `_signal`）⇒ 只传
+ *   `AbortSignal` 不会真的中止请求，必须自己 race 一个上限。
+ * - 用 `setTimeout` 而不是 `AbortSignal.timeout()`：**后者给不了句柄**，
+ *   每轮会留一个孤儿定时器（`CHECKIN_SAVE_TIMEOUT_MS` 那条兜底踩过同款）。
+ * - 失败/超时**只记日志、不上抛**：余额是只读刷新，绝不能影响签到结果与水位线
+ *   （水位线没推进 ⇒ 下一轮重打**写操作**签到，代价高得多）。
+ *
+ * @param dispatch - 内部方法派发器（生产传 `handleMethod`）。
+ * @param warn - 日志出口（生产传 `ctx.logger?.warn`）。
+ * @returns `AutoCheckinDeps.refreshBalances` 的实现。
+ */
+export declare function createCheckinBalanceRefresh(dispatch: MethodDispatcher, warn: (message: string) => void): (provider: string) => Promise<void>;
 export declare function collectCreditBalances<TCredential = BuddyCredential, TProduct = BuddyProduct>(accounts: readonly ProviderAccountEntry[], product: TProduct, deps: CreditsEndpointDeps<TCredential, TProduct>): Promise<RpcCreditsBalancesResponse['accounts']>;
 /**
  * 注册 Jet Hub 管理 API 端点。
@@ -644,6 +763,28 @@ export interface JetHubAuths {
      * —— 一次做完的同步路径 ⇒ 返回体靠 `reused: true` 走前端的成功出口。
      */
     readonly astudio: AstudioAuth;
+    /**
+     * 超级麦吉（Magicrew，2026-10-29）。
+     *
+     * ⚠️ 值必须是 `index.ts` 里 `registerProviderRuntime` 那个 `registry` 数组中
+     * `['magicrew', magicrewAuth]` 的**同一个对象**，否则守卫用例布在该实例上的
+     * spy 收不到注册循环的调用（本仓库复发过 6 次）。
+     */
+    readonly magicrew: MagicrewAuth;
+    /**
+     * **MagiCrew 国际站**（`magicrewintl`，2026-11-01 用户要求）。
+     *
+     * ⚠️ 与 `magicrew` **共用同一个 `MagicrewAuth` 类**（两站只差产品配置），
+     * 故类型相同、只是**另一个实例** —— 与 `minimax` / `minimaxintl`、
+     * `qoder` / `qodercn` 同型。
+     * ⚠️ 两站账号体系**物理隔离**（同一个 Go 服务的两个数据面）、凭据 ref 前缀不同
+     * （`MAGICREW_*` / `MAGICREWINTL_*`）。若这里的**键与值接错**，症状是
+     * 「国际站账号的续期去刷了国内站凭据」，而 `authOf` 会把国际站账号
+     * 分派到**国内站实例**上。
+     * ⚠️ 值必须是 `index.ts` 里 `registerProviderRuntime` 的 `registry` 数组中
+     * `['magicrewintl', magicrewIntlAuth]` 的**同一个对象**（同 `magicrew` 那条）。
+     */
+    readonly magicrewintl: MagicrewAuth;
     readonly autoclaw: AutoclawAuth;
     /**
      * **AutoClaw 国际版**（`autoclawintl`）。
@@ -665,6 +806,82 @@ export interface JetHubAuths {
      * ⚠️ 值是 `ModelscopeAuth` **Service 实例**（与 accio 同款），不是命名空间。
      */
     readonly modelscope: ModelscopeAuth;
+    /**
+     * 七牛云 AI（Qiniu）—— **本 fork 独有**（上游 rc.11 仍无此 provider）。
+     *
+     * ⚠️ 值是 `QiniuAuth` **Service 实例**，与 modelscope 同款。
+     */
+    readonly qiniu: QiniuAuth;
+    /**
+     * MonkeyCode —— **本 fork 独有**（2026-11-02）。
+     *
+     * ⚠️ 值是 `MonkeycodeAuth` **Service 实例**，与 modelscope / qiniu 同款。
+     * ⚠️ 它与 qiniu 都是「无 refresh 端点」的静态 Key 渠道 ⇒ 刻意**不进**
+     * `SELF_HEAL_REFRESHABLE_PROVIDERS`，而是登记在
+     * `tests/unit/credits-balance-self-heal.spec.ts` 的 `SELF_HEAL_EXEMPT`
+     * 豁免表里（带可核对理由）。漏登记即红 —— 那张表是反向守卫。
+     */
+    readonly monkeycode: MonkeycodeAuth;
+    /**
+     * MonkeyCode 国际站（`monkeycode-ai.net`，2026-11-02）—— 与国内站**独立部署**：
+     * 账号池、会话 cookie、网关凭据完全不通用（实测国内 cookie 打国际站回 401）。
+     *
+     * ⚠️ 与 `monkeycode` 是**同一个类的两个实例**（只差 `product`）⇒
+     * `probeById` / `WRITES_RATE_LIMIT_PROVIDERS` / ref 前缀表 / 积分表每处都要
+     * 两站到位，漏一处静默失效（与 `minimax` / `minimaxintl` 同型）。
+     * ⚠️ 同样**不进** `SELF_HEAL_REFRESHABLE_PROVIDERS`，在
+     * `SELF_HEAL_EXEMPT` 里登记理由。
+     */
+    readonly monkeycodeintl: MonkeycodeAuth;
+    /**
+     * 百智云（`baizhi`，2026-11-02）—— 静态 `sk-…` Key 直连
+     * `ai-models.app.baizhi.cloud`，**按量计费**、无每日额度/积分/签到。
+     *
+     * ⚠️ 它与 monkeycode 两站、qiniu 同为「无 refresh 端点」的静态 Key 渠道 ⇒
+     *    刻意**不进** `SELF_HEAL_REFRESHABLE_PROVIDERS`，由
+     *    `tests/unit/credits-balance-self-heal.spec.ts` 的 `SELF_HEAL_EXEMPT` 记录理由。
+     */
+    readonly baizhi: BaizhiAuth;
+    /**
+     * QuWork（`qurwork`，2026-12-08）—— **本 fork 独有**。
+     *
+     * ⚠️ 凭据 `llm_token` 只在网页登录响应里下发一次，**没有 refresh 端点**
+     *    ⇒ 与 monkeycode / qiniu 同格：刻意**不进**
+     *    `SELF_HEAL_REFRESHABLE_PROVIDERS`，由
+     *    `tests/unit/credits-balance-self-heal.spec.ts` 的 `SELF_HEAL_EXEMPT` 记录理由。
+     */
+    readonly qurwork: QurworkAuth;
+    /**
+     * 腾讯 Marvis（`marvis`，2026-11-09）—— **本 fork 独有**。
+     *
+     * ⚠️ 值是 `MarvisAuth` **Service 实例**（与 modelscope / qiniu 同款）。
+     * ⚠️ 它**有**真实 refresh 端点（`POST /marvis_client_login/marvis_refresh_token`）
+     *    ⇒ **必须**登记进 `SELF_HEAL_REFRESHABLE_PROVIDERS`（漏了症状是积分行
+     *    恒「未登录」而上游其实只需一次 refresh，且日志零字 —— issue IKKHL5）。
+     */
+    readonly marvis: MarvisAuth;
+    /**
+     * AgnesCode 国内站（`agnescode`，2026-11-19）—— **本 fork 独有**。
+     *
+     * ⚠️ 凭据是**本机桌面客户端登录态**（`%APPDATA%\AgnesCode`，Chromium
+     *    `os_crypt` + DPAPI），不是可粘贴的 Key ⇒ 本家的 `account.create`
+     *    走「导入本机会话」分支（与 AStudio 同族）。
+     * ⚠️ **没有** refresh 端点 ⇒ 与 monkeycode / qiniu 同格：刻意**不进**
+     *    `SELF_HEAL_REFRESHABLE_PROVIDERS`，而是在 `SELF_HEAL_EXEMPT` 里登记理由。
+     */
+    readonly agnescode: AgnescodeAuth;
+    /**
+     * AgnesCode 国际站（`agnescodeintl`）—— 与国内站是**两套独立账号体系**
+     *（`*.agnes-ai.cn` / `*.agnes-ai.com`），实现完全共用、只差 `product`。
+     *
+     * ⚠️ 与 `agnescode` 是**同一个类的两个实例** ⇒ `probeById` /
+     *    `WRITES_RATE_LIMIT_PROVIDERS` / ref 前缀表 / 积分表 / registry 数组 /
+     *    本接口每处都要两站到位，漏一处静默失效
+     *（minimax / monkeycode 都复发过同一形态）。
+     */
+    readonly agnescodeintl: AgnescodeAuth;
+    readonly today: TodayAuth;
+    readonly todayintl: TodayAuth;
 }
 /**
  * 按 provider id 取 auth 实例。
@@ -734,6 +951,48 @@ export interface ModelCatalogSource {
         name: string;
         isFree?: boolean;
     }[];
+    /**
+     * ★ 本家目录里的**未决**活动候选（方案 A 的悬停出口）。
+     *
+     * ## 为什么必须有它
+     *
+     * 宿主徽标契约只有 `{ text, tone }`（实测 dsh-llm 0.2.2-rc.3：badge 的白名单只
+     * 写出这两格，`hover` / `tooltip` / `title` 在该文件里各 0 次命中），而上游那句
+     * 活动说明与有效期是**另一个字段**。于是 `conversation.input.model.label` 的
+     * 占位者要画悬停，只能自己拿到候选表。
+     *
+     * ⚠️ 交出去的是**未决候选**（`ModelPromotion` 原样），不是挑好的徽标：把徽标
+     * 在装配时刻定死并缓存正是 issue #101 要修的形态。渲染侧每次读自己的时钟。
+     *
+     * ⚠️ **同步、零网络**：读的是已落缓存的目录（与 `listAllModels()` 同一约束,
+     * 面板/选择器渲染路径会调它）。
+     *
+     * ⚠️ **可选成员**：只有目录里真的带活动数组的家实现（buddy 系 + qoder 系）。
+     * 其余家不实现 ⇒ 该 provider 不出现在结果里，客户端因此**回落到宿主自己的
+     * 徽标数据面**（`props.model.badge`），行为与加这条判据之前一致。
+     */
+    promotionCandidates?(): readonly PromotionCandidateRow[];
+    /**
+     * 「我这份 `listAllModels()` **确认**来自远端完整读取」的适配器自报钩子。
+     *
+     * ## 用途（`model.list` 的「已下架」判据）
+     *
+     * `model.list` 补回黑名单条目时，只补**仍在售**的（否则上游已下架、
+     * 用户曾关掉的模型会永久留在设置页、点开必然 404）。
+     * 但「不在 `listAllModels()` 里」**不足以**证明已下架：冷缓存 / 远端降级时
+     * 它返回的是各家**编译期兜底表**（远端目录的**子集** —— Issue IKJW33 实测
+     * `cline` 冷缓存 3 条 vs 远端 460 条）。拿子集当在售集合会把用户关掉的
+     * **在售**模型判成已下架 ⇒ 从设置页彻底消失、无法重新打开。
+     *
+     * ⇒ 只有本方法返回 `true` 时才允许隐藏；返回 `false` / 未实现（`undefined`）
+     * 一律**放弃判据**（照旧补回）。方向与 `dead-model-store.ts` 的
+     * 「不从残缺目录反推」一致：**宁可留幽灵，不可删在售**。
+     *
+     * ⚠️ **可选**：只有能证明自己目录来源的家实现它（当前只有 codearts ——
+     * 它有两个目录端点、且由接线层的 `catalogComplete` 上报两来源成败）。
+     * 其余家不实现 ⇒ 行为与加这条判据之前逐字节一致。
+     */
+    catalogConfirmedRemote?(): boolean;
     /**
      * 聚合目录（**可选** —— 只有聚合适配器实现它）。
      *

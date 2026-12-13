@@ -115,6 +115,45 @@ export declare function makeReadImageRequest(ctx: Context): (attachment: unknown
  * ⚠️ 一致性与「漏一家」由 `tests/unit/provider-runtime-wiring.spec.ts` 的 probe
  * 域守卫从硬编码清单 + {@link PROBE_EXEMPT} 派生锁死（漏挂会让它**点名**变红）。
  */
+/**
+ * ★★★ **子代理的「主代理起点」解析**（2026-11-26 从 `apply()` 内抽到模块级）。
+ *
+ * ## 为什么抽出来
+ *
+ * 上游审计第四轮（PR #158）要求给 P0-A 补**行为级守卫**，但原实现是
+ * `apply()` 里的局部闭包 ⇒ **单测拿不到** ⇒ 只能写源码正则，
+ * 而源码正则对 `if (false && …)` 天然免疫（上游实测 116 条全绿）。
+ *
+ * ⇒ 抽出成纯函数（依赖全部**注入**），可被真值驱动地测。
+ *
+ * ## 判据（与 `credential-resolver` **必须同源**）
+ *
+ * | 级 | 来源 | 何时有效 |
+ * |---|---|---|
+ * | ① | `activeAccountOf(父会话)` | 父会话**发过请求**（绝大多数）|
+ * | ② | `preferredRotationFor(父会话)` | 插件刚重启 / 父会话还没发过请求 |
+ *
+ * ⚠️ **顺序不能反**（这是 P0-A 的缺陷本体）：
+ * 原来这里只有 ②，而报障的 codearts 正好落在错的一边 ——
+ *
+ * - 主代理下拉框 `acc1`、**实际在用 `acc3`**、子代理 `sequence` slot=0；
+ * - 只读下拉框 ⇒ `(0+1)%4 = 1` ⇒ `acc2`（**错**，上游实测就是这个值）；
+ * - 读实际在用 ⇒ `(2+1)%4 = 3` ⇒ `acc4`（**对**）。
+ *
+ * `credential-resolver.ts` 那条腿一直是 `activeAccountOf ?? preferredRotationFor`
+ * （见其 `:858` / `:1041`）⇒ 本函数与它**逐字同源**（本仓红线：同一语义不得两套）。
+ *
+ * @returns 主代理起点账号 id；拿不到 ⇒ `undefined`（调用方按「无锚点」降级）
+ */
+export declare function resolveSubagentMainStartId(pool: {
+    subagentAssignmentOf?: (provider: string, sessionId: string) => {
+        parentSessionId?: string;
+    } | undefined;
+    activeAccountOf?: (provider: string, sessionId: string) => string | undefined;
+    preferredRotationFor?: (provider: string, sessionId: string) => string | undefined;
+}, providerId: string, sessionId: string | undefined, 
+/** 父会话兜底来源（`apply()` 内的 `resolveSubagentParent`）。 */
+resolveParent: (sessionId: string) => string | undefined): string | undefined;
 export declare const probeById: Record<string, NonNullable<ProviderRuntime['probe']>>;
 /** 注册 codeartsAuth 服务与 codearts LLM 路由（不注册斜杠命令）。 */
 export declare function apply(ctx: Context): void;

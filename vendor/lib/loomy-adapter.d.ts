@@ -21,6 +21,26 @@ import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelIn
 import { AccountPool } from './account-pool.js';
 import { type LoomyCredential } from './loomy.js';
 import { type LoomyProduct } from './loomy-product.js';
+/**
+ * 档位 id 数组 → `LlmResolvedModelInfo['reasoning']`（**唯一**实现）。
+ *
+ * ⚠️ 抽成模块级纯函数是因为它现在有**三个**消费者：目录内条目走
+ * `LoomyAdapter.reasoningFor`，目录外 id 的**声明**走 `unknownModelReasoning`，
+ * 目录外 id 的 **wire 白名单**走 `stream()`（2026-11-06 审计 #9：声明与上行
+ * 不同源会让用户选的档位静默蒸发成服务端默认档，且零提示）。
+ * 两套实现会漂移成「目录内下发 high、目录外不发」这类静默缺陷 ——
+ * 与本仓库红线「同一 provider 内不得有两套同义判据」同型。
+ *
+ * 三条口径：
+ * 1. `efforts` **原样取远端顺序**（服务端下发的就是展示顺序，DSH 当作展示序）；
+ * 2. `defaultEffort` **必须落在 `efforts` 内** —— DSH 会拿它直接发请求，
+ *    给一个不存在的档位会抛 `UNSUPPORTED_REASONING_EFFORT`，比不给更糟；
+ * 3. 档位为空时不声明 `reasoning`（UI 显示「当前模型未提供推理等级」）。
+ *
+ * @param efforts - 档位 id 列表（远端 `reasoning_efforts` 或兜底表同名字段）。
+ * @returns 可直接进 `resolveModel()` 的 `reasoning`，或 `undefined` 表示不声明。
+ */
+export declare function reasoningFromEfforts(efforts: readonly string[] | undefined): LlmResolvedModelInfo['reasoning'];
 /** 本适配器注册的 provider 路由名（等价于 `LOOMY.id`）。 */
 export declare const PROVIDER = "loomy";
 /** 远端模型条目（已归一）。 */
@@ -52,6 +72,34 @@ export interface LoomyRemoteModel {
  * 模型的输入模态含 `image`（能看图），那不是生图模型。
  * ⚠️ 展示名经 `loomyDisplayName` 规范化（远端原值是三种括号风格混用）。
  */
+/**
+ * ★★★ **多账号目录取并集**（GitHub #207）。
+ *
+ * ## 缺陷
+ *
+ * 目录原先只拉「手动顺序里第一个可用账号」的远端目录（`fetchRemoteModels` 里
+ * `pool.getAvailableAccount(LOOMY.id, '')`）⇒ 第二个账号独有的模型在模型选择器里
+ * **永久选不到**。实测两账号目录 10 vs 2 条、差集 2 个模型。
+ *
+ * 这与 `agnescode`（`catalog()` 里 `merged` 并集）和 `qoder`（远端按账号下发必须并集）
+ * 是同一类坑，loomy 是漏网的那家。
+ *
+ * ## ⚠️ 为什么并集是对的（有真机实测，不是推断）
+ *
+ * 报障者做的决定性实验（2026-12-01，真实凭据、逐个串行、SSE 流）：
+ * **目录 ≠ 可用性** —— 账号 A 能调 B 独有的 `spark.x2.6-low` / `spark.x2.6-4b`（均 200 OK），
+ * 账号 B 也能调 A 独有的 `spark.x2.6` / `GLM-5.3-Flash`（均 200 OK）。
+ *
+ * ⇒ 因此**不需要**给选号加「只挑含该模型的账号」的过滤（那会把可用组合凭空砍掉）；
+ * 只要把目录并起来让模型**可选**即可 —— 任何账号都能服务它们。
+ *
+ * ## 合并规则
+ *
+ * 按 `id`（上游 `model_item_key` 规范化后的 id，请求里用它路由）去重，**先到先得**：
+ * 同一 id 在两个账号的目录里可能带不同 `name`/`tags`（活动标签按账号下发），
+ * 保守取**先出现**的那份，不拼接、不覆盖 —— 拼接会造出上游没下发的组合。
+ */
+export declare function mergeLoomyRemoteCatalogs(catalogs: readonly (readonly LoomyRemoteModel[])[]): LoomyRemoteModel[];
 export declare function parseLoomyRemoteModels(payload: unknown): LoomyRemoteModel[];
 /** {@link LoomyAdapter} 的构造选项。 */
 export interface LoomyAdapterOptions {
@@ -65,7 +113,7 @@ export interface LoomyAdapterOptions {
      * `AccountPool.getAvailableAccount` 的 `modelId` —— 早期实现传空串
      * （等于不按模型过滤），会让模型级限流失效。
      */
-    resolveCredential: (modelId?: string) => Promise<LoomyCredential | undefined>;
+    resolveCredential: (modelId?: string, sessionId?: string) => Promise<LoomyCredential | undefined>;
     /**
      * 凭据失效时的处理。
      *
@@ -166,7 +214,7 @@ export declare const LOOMY_PROBE_BACKOFF_MS: number;
  * （下一次请求报 `no usable credential; log in first`）。
  * buddy 的既有实现是分开的：只有限流类写标记，认证类只 `continue`。
  */
-export type LoomyFailureClass = 'quota' | 'rate' | 'auth' | 'other';
+export type LoomyFailureClass = 'quota' | 'rate' | 'auth' | 'upstream' | 'other';
 /**
  * 判定失败类别（与 {@link RaccoonFailureClass} 同构——raccoon 与 loomy 的额度
  * 错误形态同族：`14018 Credits exhausted`，HTTP 层无专用状态码，文案是主通道；
@@ -201,6 +249,27 @@ export type LoomyFailureClass = 'quota' | 'rate' | 'auth' | 'other';
  * `classifyRaccoonFailure` 是同一张表的两个实现，任一侧单方面改动都会造成
  * 本文件记的这起「同型复发」。回归用例用同一批真实报文喂两个分类器对拍。
  */
+/**
+ * ★★ **把上游响应头里的追踪标识摘出来**（2026-11-28，Gitee IKXQMQ）。
+ *
+ * ## 为什么需要
+ *
+ * 报障者在本插件得到 `loomy: 请求有误，请重试；若多次出现请更新应用版本`，
+ * 而**同一账号在 Loomy 官方 IDE 里正常**。那句话经核实**是上游原话**
+ * （本仓 `errorDetail()` 不截断、完整透传 message）。
+ *
+ * ⇒ 但**响应头一个都没读** ⇒ 上游若把业务码放在头里（很多网关这么做），
+ * 用户和我们都**永远看不到**。这与刚修的 codearts `TM.00000001`
+ * （文案要 logid 却不输出）是**同族缺陷**。
+ *
+ * ## 只取一层，不做猜测
+ *
+ * 只用**通用**的追踪头名（各家网关都用这几个），命中就附、没命中就不附 ——
+ * 不编造字段、不猜业务含义。
+ */
+export declare function loomyTraceHeadersOf(headers: {
+    get(name: string): string | null;
+} | undefined): string;
 export declare function classifyLoomyFailure(errorText: string, status: number): LoomyFailureClass;
 /**
  * 该失败是否值得「换下一个账号」重试。
@@ -209,6 +278,32 @@ export declare function classifyLoomyFailure(errorText: string, status: number):
  * 的 429 边界那次已验证过）。
  */
 export declare function shouldRotateLoomyAccount(errorText: string, status: number): boolean;
+/**
+ * ★★ **是否值得「换下一个账号」** —— 与 {@link shouldRotateLoomyAccount} **不同**：
+ * `upstream`（上游网关 5xx）**不换号**。
+ *
+ * ## 为什么 upstream 不参与换号（2026-11-21 正向审计用数据推翻了我的第一版）
+ *
+ * 我第一版让 `upstream` 参与换号（对齐 qoder）。审计指出主形态是**模型级**故障：
+ *
+ * | 报文 | 次数 | 语义 |
+ * |---|---|---|
+ * | `该模型服务暂时不可用，请切换其他模型试试` | 18 / 23 | **模型级** —— 换账号大概率无效（同一模型在别的号上同样不可用）|
+ * | `<html>504 Gateway Time-out</html>` | 5/23 | 网关级，换号**可能**有效 |
+ *
+ * 而 swap 的代价：`LOOMY_MAX_ROTATE = 8` ⇒ 最坏 **8 发全量 prompt**，
+ * 比修前的「同一个号 1 次 + 宿主重试 5 次 = 6 发」更贵（池 ≥7 时 **+33% 成本**）。
+ * 而该会话 prompt 已达 **24.5 万 tokens** ⇒ 这是实打实的钱。
+ *
+ * ⇒ **只补归因，不动换号行为**（即报障者建议的「修法 1：零风险」）。
+ *   `upstream` 类的价值是：① 不再显示成「模型不可用」误导用户去手动切模型；
+ *   ② 不写冷却（网关抖动不是账号坏了）。
+ *
+ * ⚠️ **代价如实登记**：这只改归因，**不解决**「宿主 `llm-retry` 白重试 5 次」
+ *   （错误码仍是 `SERVER`，在宿主 `DEFAULT_RETRYABLE_CODES` 里）。要解决它得改
+ *   错误码或填准确 `providerRetryAfterMs`，属宿主策略面，本轮未动。
+ */
+export declare function rotatesLoomyAccount(cls: LoomyFailureClass): boolean;
 /**
  * **Loomy 专属**：`HTTP 200 + 业务码 100002` 是否该按「认证失败、值得换号」处理。
  *
@@ -396,6 +491,14 @@ export declare class LoomyAdapter extends LlmAdapter {
      * 2. `defaultEffort` **必须落在 `efforts` 内** —— DSH 会拿它直接发请求，
      *    给一个不存在的档位会抛 `UNSUPPORTED_REASONING_EFFORT`，比不给更糟；
      * 3. 远端未下发档位时不声明 `reasoning`（UI 显示「当前模型未提供推理等级」）。
+     *
+     * ⚠️ **已知残余（2026-11-06 审计 #6，登记不修）**：目录内条目远端**未下发**
+     * 档位（`reasoning_efforts: []` 会被 `parseLoomyRemoteModels` 省略键）⇒ 不声明
+     * ⇒ 用户持久化过的档位仍会被 dsh-llm 硬抛（与本 PR 报障同型但**入口不同**：
+     * 报障是目录外 id，这里是目录内无档位条目 —— 且仅当该 id 也不在兜底表时）。
+     * 刻意**不**在这里回退产品级五档：远端对目录内条目的逐模型声明是优先事实，
+     * 空档位可能是服务端刻意的（「全部 chat 模型逐字相同」只是快照，2026-11-06）。
+     * wire 侧白名单已与声明同源（`stream()`），故该形态下两侧一致地「不声明也不发」。
      */
     private reasoningFor;
     /**

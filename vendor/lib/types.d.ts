@@ -90,6 +90,41 @@ export interface ProviderAccountEntry {
      */
     modelRateLimits?: Record<string, number>;
     /**
+     * 「账号被上游策略封禁」的**首次观测时刻**（毫秒）；缺省/0 = 未封禁。
+     *
+     * ## 为什么必须与 `modelRateLimits` 分开（Gitee issue IKS2MV）
+     *
+     * 两者的**恢复方式**完全不同，混在一张表里必然出事：
+     *
+     * | | `modelRateLimits` | 本字段 |
+     * |---|---|---|
+     * | 语义 | 限流（**单个模型**） | 封号（**整个账号**） |
+     * | 上游形态 | HTTP 429 + `code 6004` + **明确的重置时刻** | HTTP 403（2026-10-16 起也可能是 400）+ `code 11140` + `账号存在异常行为`，**不给时刻** |
+     * | 能否自愈 | 等时间到 | **只能重新登录 / 人工解封** |
+     *
+     * 旧实现把 11140 也写进 `modelRateLimits`（30 分钟冷却），于是：30 分钟后标记
+     * 自动过期 ⇒ 面板恢复「已就绪」⇒ 用户以为账号好了 ⇒ 下一轮再撞 403 ⇒ 循环。
+     * 用户报障原话：「11 个账号 8 个被封，面板上全部绿色『已就绪』」。
+     *
+     * ## 清除路径（**不自动过期**）
+     *
+     * 1. 该账号**实测成功**：`account.retest`（要求**所有**带标记的模型都通过 ——
+     *    证据强度足够的那一条）；
+     * 2. 用户点「重置」（`account.reset` / `account.resetAll`，清限流标记时一并清它）；
+     * 3. 账号被删除。
+     *
+     * 选号侧也据此**排除整个账号**（封号是账号级）—— 与 `modelRateLimits` 的
+     * 逐模型过滤不同，见 `AccountPool.candidateAccounts`。
+     */
+    policyBlockedAtMs?: number;
+    /**
+     * 上游封禁报文的原文（`displayMsg`，如「账号存在异常行为，已被限制使用」）。
+     *
+     * 仅用于**展示**（面板上那行红字），不参与任何判据 —— 判据只看
+     * {@link policyBlockedAtMs}。值域由 `sanitizeAccounts` 截断到 200 字符。
+     */
+    policyBlockedMessage?: string;
+    /**
      * TRAE 签到设备轮换代次（仅 `trae` provider 使用）。
      *
      * 业务码 `9074`（签到人数过多）的限流范围是 **device_id 而非账号**：
@@ -238,6 +273,57 @@ export interface ProviderAccountStatus extends ProviderAccountEntry {
      * 且客户端那份一旦漏判形状就会回显原文。
      */
     modelscopeKeyMask?: string;
+    /**
+     * Qoder 账号是否已保存网页会话 Cookie（用于读资源包逐笔到期）。
+     * 只下发布尔值，Cookie 本身绝不下发。
+     */
+    qoderWebSession?: boolean;
+    /**
+     * 七牛云 API Key 的**打码串**（宿主侧 `maskQiniuKey` 生成，形如 `sk-a…wxyz`）。
+     *
+     * ⚠️ 只下发打码串，**绝不下发明文**（凭据经 RPC 明文下发等于把它摊到客户端的
+     * devtools / 日志 / 崩溃上报里）。与 `modelscopeKeyMask` 同款。
+     */
+    qiniuKeyMask?: string;
+    /**
+     * MonkeyCode API Key 的**打码串**（宿主侧 `maskMonkeycodeKey` 生成，形如
+     * `oma_…wxyz`）。
+     *
+     * ⚠️ 只下发打码串，**绝不下发明文**（同 `qiniuKeyMask` / `modelscopeKeyMask` /
+     * `baizhiKeyMask`）—— 打码由宿主算好，客户端拿不到凭据，两端各写一份判据必然漂移。
+     *
+     * ⚠️ 这里**没有**、也不再有 `channel` 字段：2026-11-02 拆站后 `monkeycode`
+     * 与 `monkeycodeintl` 是两个独立 provider，一个账号只可能属于其中一个，
+     * 「这个账号走哪条通道」不再存在（拆站前那个 `monkeycodeChannel` 已删）。
+     */
+    monkeycodeKeyMask?: string;
+    /**
+     * 该账号凭据里是否带了平台会话 cookie（决定额度行渲染「未配置会话」还是读数）。
+     *
+     * ⚠️ 额度/积分/签到需要 web 会话 cookie，没有它时卡片要给出「未配置会话」提示，
+     * 而不是显示一个假的 0。
+     *
+     * ⚠️ 2026-11-02 三审 F🟡-9：本处原有一段讲 `monkeycodeChannel`（`baizhi` 白泽直连 /
+     * `gateway` 网关）的注释 —— 那个字段在 2026-11-02 拆站时**已删**（现在
+     * `monkeycode` 与 `monkeycodeintl` 是两个独立 provider），而注释没同步删。
+     * → 已删除该段，字段本体（`monkeycodeHasSession`）保留。
+     */
+    monkeycodeHasSession?: boolean;
+    /**
+     * 百智云账号的**打码** API Key（形如 `sk-a…wxyz`）。
+     *
+     * ⚠️ 只下发打码串，**绝不下发明文**（同 `qiniuKeyMask` / `monkeycodeKeyMask`）。
+     * ⚠️ 打码由宿主 `maskBaizhiKey` 算好：客户端拿不到凭据，两端各写一份判据必然漂移。
+     */
+    baizhiKeyMask?: string;
+    /**
+     * 是否存有百智云**控制台**网页登录态（`session_cookie`）。
+     *
+     * 卡片据此决定积分行的显示方式：没有会话时不该报「查询失败」红字，而应
+     * 显示「用浏览器登录后可查看积分」（2026-11-02 用户报障：只填 Key 的账号
+     * 积分行空白且没有任何引导）。
+     */
+    baizhiHasSession?: boolean;
 }
 /** Jet Hub 在 ctx.settings 中的 schema */
 export interface JetHubConfig {
@@ -259,12 +345,55 @@ export interface RpcListAccountsResponse {
 export interface RpcCreateAccountRequest {
     provider: string;
     /**
+     * 登录方式（**仅 Magicrew / 超级麦吉需要**）。
+     *
+     * 超级麦吉有三条登录路径，其中「从本机浏览器读已登录态」这条**零门槛**
+     * （用户只要在 Edge / Chrome 里登录过 `www.letsmagic.cn`，凭据就已经在
+     * 本地 leveldb 里，不需要开窗口、也不需要手机号密码）：
+     *
+     * - 缺省：按 `phone` + 密码登录（见下两个字段）；
+     * - `'local-browser'`：不开窗口，直接从本机浏览器 localStorage 取登录态；
+     *   读不到 ⇒ 返回可读错误，**不建账号**。
+     * - `'browser'`：**开一个独立 profile 的浏览器窗口**让用户在网页里登录，登完
+     *   再把凭据读回来（分钟级；走 `login.poll` 三步式，不在 `account.create` 里等）。
+     *   用户没登完 ⇒ `login.poll` 报终态并**删掉**占位条目。
+     *
+     * ⚠️ 来自客户端自报的 RPC 载荷（无 schema 校验）⇒ 读取侧按字面量白名单判，
+     * 未登记的值一律当作缺省路径（**不报错、不静默改变语义**）。
+     */
+    /**
+     * `'cookie'`（**仅豆包**，2026-11-26）：用户从自己浏览器登录豆包后把
+     * `Cookie` 请求头整段粘进来，宿主解析 `sessionid` 落库。
+     *
+     * ⚠️ 为什么要有这条路：豆包扫码在「扫码后」强制要 SDK 现场算的
+     * `sign/qs/a_bogus`（绑定当次 query，纯 HTTP 造不出来），扫码登录在
+     * 无浏览器环境下必然卡在 `2156 服务繁忙`。粘 cookie 不经过 passport 的
+     * 强校验，是等价且稳定的入口。
+     */
+    mode?: 'local-browser' | 'browser' | 'magpie-import' | 'cookie';
+    /**
+     * 粘贴的豆包 cookie 串（**仅 `mode: 'cookie'`**）。
+     *
+     * 允许整段 `Cookie: a=1; b=2` 头，也允许只给 `sessionid=…`；解析时统一
+     * 归一化。凭据里只存这份 cookie 与由 `sessionid` 派生的设备身份。
+     */
+    cookie?: string;
+    /**
      * 手机号（**仅 Loomy 需要**）。
      *
      * 其余 7 个 provider 是「返回 loginUrl 让用户在浏览器里授权」，
      * 不需要手机号；Loomy 走**短信验证码**登录，故须由前端先收集。
      */
     phone?: string;
+    /**
+     * 密码（**仅 Magicrew / 超级麦吉需要**）。
+     *
+     * ⚠️ 只用于**一次性登录请求体**，**绝不落盘**（凭据里只有 jwt / apiKey /
+     * refreshToken；`MagicrewCredential` 没有 password 字段，这是刻意的）。
+     * ⚠️ 它的存在让 `account.create` 多了一条「带密码」的分支 —— 其余 provider
+     * 仍是「返回 loginUrl 让用户在浏览器里授权」。
+     */
+    password?: string;
     /**
      * 登录渠道（**仅 ZCode 需要**）。
      *
@@ -347,6 +476,27 @@ export interface RpcCreateAccountRequest {
      * ⚠️ 缺省 = 空串 = 直连，与既有行为**逐字一致**。
      */
     qoderProxy?: string;
+    /**
+     * 登录渠道（**仅腾讯 Marvis 需要**）。
+     *
+     * Marvis 只有两种 OAuth：`'1'` = QQ、`'2'` = 微信。缺省 `'1'`（与
+     * `MarvisCredential.login_type` 的取值域逐字相同 —— 不是 `'QQ'` / `'WX'`）。
+     *
+     * ⚠️ 来自客户端自报的 RPC 载荷（无 schema 校验）⇒ 读取侧按字面量白名单判，
+     *    未登记的值一律当作缺省（`'1'`），不报错。
+     */
+    marvisLoginType?: '1' | '2';
+    /**
+     * magpie 的 `plugin-auth.json` 片段（**仅 Marvis 的 `mode: 'magpie-import'` 需要**）。
+     *
+     * 用户从 `~/.config/magpie/plugin-auth.json` 里复制 `marvis` 那一项（可以是整份
+     * 文件、也可以是那一项本身）粘进来 ⇒ 凭据已含 `access` / `refresh` /
+     * `metadata.openid` / `metadata.guid`，**不需要任何上游请求**。
+     *
+     * ⚠️ 它与 `password` 同一条纪律：**只用于一次性导入**，解析后立刻转成
+     *    `MarvisCredential` 落凭据库，绝不原样留存。
+     */
+    magpieCredential?: string;
 }
 export interface RpcCreateAccountResponse {
     accountId: string;
@@ -451,6 +601,26 @@ export interface RpcPollLoginRequest {
     provider: string;
 }
 /**
+ * RPC: 手动提交回调链接（codearts 华为云 / trae 字节跳动）。
+ *
+ * 用途：授权回调被定向到**宿主本机**的 `127.0.0.1:<port>`，用户在手机 /
+ * 另一台电脑上完成登录时那一跳打不开，但地址栏里留下一条合法的回调链接。
+ * 把它交回来即可在本机完成原来只有浏览器能完成的那一步。
+ *
+ * 两家机制不同（codearts 回传 code 需交换、trae 直传 token），但「人工搬运
+ * 回调链接」是同一语义 ⇒ 共用本端点；由登记时的 provider 决定转调哪个提交入口。
+ */
+export interface RpcSubmitCallbackRequest {
+    /** `account.create` 返回的占位账号 id（本进程内存里的那一轮登录）。 */
+    accountId: string;
+    /**
+     * 用户粘贴的整条回调链接。
+     * - codearts：`http://127.0.0.1:<port>/oauth/callback?code=…`（或旧流程 `secret=`）；
+     * - trae：`http://127.0.0.1:<port>/authorize?refreshToken=…&userInfo=…&userJwt=…`。
+     */
+    callbackUrl: string;
+}
+/**
  * RPC: 轮询登录进度（`login.poll`）。
  *
  * ## 三态 —— ⚠️ 必须按 `done` **与** `success` 两个字段判
@@ -473,6 +643,68 @@ export interface RpcPollLoginResponse {
     done: boolean;
     success?: boolean;
     error?: string;
+}
+/**
+ * RPC: 手动提交 OAuth 回调地址（`login.submitCallback`）。
+ *
+ * ## 为什么需要它
+ *
+ * 回调式 provider 的 OAuth 都把浏览器重定向到
+ * `http://127.0.0.1:<port>/<各自的回调路径>`。这个地址**只在运行 DSH 的那台
+ * 机器上有效**。
+ *
+ * ⚠️ **各家路径互不相同**（PR #8 审计 P2-1 实测，别照抄任何一家）：
+ * codearts `/oauth/callback`（`src/oauth.ts` 的 `REDIRECT_PATH`，**只有它用这个
+ * 常量**）、gemini `/oauth-callback`（且 host 是 `localhost`）、lobsterai 与
+ * accio `/auth/callback`、autoclaw 国际版 `/auth/callback-zai`、trae `/authorize`。
+ *
+ * 用户通过外网（反向代理 / 端口转发 / 远程桌面）访问 DSH 时，浏览器跑在
+ * **用户本地**，`127.0.0.1` 指向用户自己的电脑 ⇒ 回调打到一台没有监听端口的
+ * 机器上，浏览器报「拒绝连接」，宿主永远收不到 `code` ⇒ 前端只能干等到
+ * 5 分钟上限后报「登录超时」。**这是网络拓扑问题，不是任何一个 provider 的
+ * 协议缺陷。**
+ *
+ * ## 修法
+ *
+ * 用户把浏览器地址栏里那条回调 URL **原样复制回来**，由**宿主代替用户**去访问
+ * 它 —— 宿主就在那台机器上，回调服务器正在 `127.0.0.1:<port>` 上监听。
+ * 于是各 provider 的 `createServer` 处理器**一行都不用改**，它们本来就在等这个
+ * 请求；`code` / `secret` / `fingerprint` / `token` 四种回调形态（见
+ * `src/login.ts` 的 `startCallbackServer` 与 `startOAuthCallbackServer`）全部
+ * 自动支持，换 token / 写凭据 / `login.poll` 报 `done` 的既有链路原样复用。
+ *
+ * ## ⚠️ 为什么**不**复用 `RpcSubmitCallbackRequest`
+ *
+ * 那个类型是 `account.submitCallback` 的入参（`{ accountId, callbackUrl }`），
+ * 它要求账号已经在宿主侧登记了专用解析器。本端点**不需要 accountId** ——
+ * 它只把 URL 交给宿主盲发一次 GET，由各 provider 自己的回调服务器处理。
+ * 同名声明会被 TypeScript 接口合并成一个「三个字段全必填」的类型 ——
+ * **危害在编译期**（PR #8 审计 P3 修正：运行时本就不校验、`payload as T` 照旧，
+ * 所以不会「互相污染」；真实后果是**合并后错通道的载荷看起来合法**：
+ * 只传 `{ url }` 的调用点不再报 TS2345，一路编译通过、运行时在
+ * `pendingManualCallbacks.get(undefined)` 处静默查不到）⇒ 必须换名。
+ */
+export interface RpcLoginSubmitCallbackRequest {
+    /** 浏览器地址栏里那条完整回调 URL（含 `code` / `state` 等查询参数）。 */
+    url: string;
+}
+/**
+ * RPC: 手动提交回调地址的响应。
+ *
+ * ⚠️ `status` 只是**回调服务器回给宿主的 HTTP 状态码**，不代表登录已成功：
+ * 真正的成功判据仍是 `login.poll` 报 `{done:true, success:true}`
+ * （回调处理器内部还要拿 `code` 去换 token，那是异步的）。
+ *
+ * 只有**成功**（2xx / 3xx）才会走到这里。各 provider 的典型取值：
+ * `200`（回调处理器已受理，`code` 换 token 在后台继续）/ `204`（OPTIONS 预检）/
+ * `307`（`secret` 分支换成功后跳 portal 结果页）。
+ *
+ * ⚠️ **`400` / `5xx` 不再是成功路径的值**（PR #8 对抗审计 P2-1）：`400` 是
+ * `state` 不匹配（过期地址）、`5xx` 是换凭据失败，两者都必须返回
+ * `ok:false` —— 否则客户端拿不到失败信号、按钮永久停在「提交中…」。
+ */
+export interface RpcLoginSubmitCallbackResponse {
+    status: number;
 }
 export interface RpcUpdateAccountRequest {
     accountId: string;
@@ -801,6 +1033,12 @@ export interface RpcCreditsBalancesRequest {
      * @see BalanceCache.readStale 的 `force` 语义（`force` 下**不兼顶**）
      */
     force?: boolean;
+    /**
+     * 写操作完成后的补读，与 force: true 一起使用。先等待目标账号在共享缓存中
+     * 已在途的查询结束，再强刷；防止领取前启动的旧查询满足领取后的读取。
+     * 省略时保留普通读取与 force 的在途去重语义。
+     */
+    afterMutation?: boolean;
 }
 /**
  * RPC: Loomy「锁定永久积分」开关的读写请求。
@@ -855,6 +1093,17 @@ export interface RpcPermanentLockResponse {
      * Loomy 没有窗口概念（它看服务端的当日池），故不带该字段。
      */
     windowDays?: number;
+    /**
+     * 当前生效的「临期」窗口（天）—— 与 {@link windowDays} **同生共死**。
+     *
+     * 面板据此把「15 天内」再切成「临期（< N 天）」与「短期（N ~ 15 天）」两段。
+     *
+     * ⚠️ **必须与 `windowDays` 同时回传**：`imminentDays` 缺席时前端会退化成
+     * 「临期窗口 = 总窗口」（即 `imminent` 恒 0、全部落短期）= 引入三档之前的
+     * 展示形态。那是**有意的向后兼容**，不是缺陷 —— 但若只在部分出口漏传，
+     * 用户会看到「有的渠道四段、有的渠道三段」，且**不会有任何报错**。
+     */
+    imminentDays?: number;
 }
 /**
  * 单个账号的积分余额。
@@ -903,6 +1152,69 @@ export interface RpcCreditsBalanceExtra {
 export interface RpcCreditsBalancesResponse {
     accounts: RpcCreditsBalanceAccount[];
     /**
+     * ★★★ **两个积分阈值**（2026-11-27 正向审计挖出）。
+     *
+     * ⚠️ 这对字段**此前完全不存在** ⇒ `src/usage-badge.ts` 透传时读不到 ⇒
+     * 客户端 `value?.imminentFloor` **恒 `undefined`** ⇒ 整条「按阈值降档」的
+     * 客户端链路是**死接线**（胶囊可用积分、弹窗排序全按 0 跑，与服务端选号分叉）。
+     *
+     * ⚠️ 它靠「对象 spread」逃过 tsc：读不存在的属性得到 `undefined` 是合法 TS。
+     * ⇒ **类型缺字段 = 运行时静默失效**。
+     */
+    imminentFloor?: number;
+    /** ★ 纯短期下限（`expiring - imminent` ≤ 它 ⇒ 按永久排队）。 */
+    expiringFloor?: number;
+    /**
+     * ★★★ **本次读数是否来自磁盘缓存**（2026-11-21，仅供客户端**内部**判断）。
+     *
+     * ## 为什么需要它
+     *
+     * 磁盘缓存让「重启后首屏」从 1~2 秒降到毫秒级，代价是**首帧显示的是上次会话的旧值**。
+     * 服务端在返回旧值的同时会 fire-and-forget 刷新，新值在 1~2 秒后就绪。
+     *
+     * **但客户端不会自动重绘** —— 面板只在「挂载 / 切 provider / 手动刷新」时读一次
+     *（60 秒轮询此前**只对 modelscope 生效**，见 `jet-hub.js` 的
+     * `if (provider !== 'modelscope') return`）。
+     *
+     * ⇒ 用户实测：「重启后过了 3 秒首次打开，显示的还是很旧的旧值」
+     *（`workbuddy` 面板：可用 269.68，而真实值已是 246.22）。
+     *
+     * ## 用法（客户端）
+     *
+     * 本字段**不上屏**（用户明确要求「前端不显示任何信息」），只用于决定
+     * 「是否在 2~3 秒后静默补读一次」。
+     *
+     * ⚠️ **不要用它渲染任何文案** —— 那是用户明确否决过的做法
+     *（他原话：「我要求的是显示积分，而不是积分的来源」）。
+     *
+     * ## 语义
+     *
+     * - `true` ⇒ 本次读数**至少有一个账号**来自磁盘缓存（可能是混合：部分缓存 + 部分实时）；
+     * - 省略 / `false` ⇒ 全部来自实时查询（或内存新鲜值）。
+     *
+     * ⚠️ 是「任一命中即为 true」而不是「全部命中」：只要有一条旧值，
+     * 界面就可能显示旧数字 ⇒ 都该触发补读。
+     */
+    fromCache?: boolean;
+    /**
+     * 该 provider 当前是否处于「**锁定永久积分**」状态。
+     *
+     * ⚠️⚠️ 2026-11-18 补齐（真实缺陷）：客户端「可用积分 = 短期 + 临期」的显示
+     *    完全依赖本字段（`value.locked`），但此前**本响应从未回传它**
+     *    ⇒ `value.locked` 恒为 `undefined` ⇒ 用户明明在面板里锁定了永久积分，
+     *    胶囊与弹窗右上角的「可用/总」却始终不出现（用户报障）。
+     *
+     * ⚠️ 为什么不能由客户端去调 `account.getRotation` 取：那会多一次 RPC、
+     *    且两处读数的时刻不同（面板可能在两次调用之间被改），
+     *    「可用」与「锁定」必须来自**同一次响应**才自洽。
+     *
+     * 语义：
+     * - `true`  ⇒ 选号只消耗短期/临期，客户端显示「可用 X / 总 Y」
+     * - `false` ⇒ 全部积分都可消费，客户端只显示总计
+     * - 缺省（旧后端）⇒ 客户端按 `!== true` 处理，退回只显总计（向后兼容）
+     */
+    locked?: boolean;
+    /**
      * 当前生效的「临时积分」窗口（天）—— **CodeBuddy / WorkBuddy / TRAE /
      * LobsterAI 返回**。
      *
@@ -930,6 +1242,18 @@ export interface RpcCreditsBalancesResponse {
      * 的账号上才非 0**。这不是缺陷，是「上游不下发 ⇒ 不编造」的如实结果（本仓库红线）。
      */
     windowDays?: number;
+    /**
+     * 当前生效的「临期」窗口（天）—— 与 {@link windowDays} **同生共死**。
+     *
+     * 判据是 registry 的 `usesExpiryWindow`（不是「是不是 buddy」）：
+     * TRAE / LobsterAI / Qoder / astudio / autoclaw / magicrew / minimax /
+     * officeace 都走同一套按到期时间分桶，故都必须回传。
+     *
+     * ⚠️ 缺席 ⇒ 前端 `normalizeImminentDays` 退化成「临期窗口 = 总窗口」
+     * ⇒ 面板只剩「永久 / 长期 / 短期」三段（临期段消失）。这是**刻意的向后兼容**，
+     * 但只在**所有** `usesExpiryWindow` 渠道都漏传时才自洽；漏一家就会不一致。
+     */
+    imminentDays?: number;
 }
 /**
  * ========================================
@@ -1174,6 +1498,29 @@ export interface RpcOnboardingClaimResponse {
     /** 领取后本地现算的累计已领。 */
     earned: number;
     total: number;
+    /**
+     * 本次**尝试了但失败**的任务（`"<key>: <原因>"`）。可选。
+     *
+     * ⚠️ 与 {@link skipped} 语义**不同**，不得混用：
+     * - `skipped` = 「**此前已完成**」（前端渲染成「N 个此前已完成」）
+     * - `errors`  = 「本次做了但没成功」⇒ 用户需要知道并可能重试
+     *
+     * ⚠️ 存在的理由（2026-11-01 协议审查）：magicrew 有 8 项新人任务，
+     * 其中 1 项失败 + 7 项成功时，旧形状**没有任何字段能表达那一项失败**
+     * ⇒ 失败被静默吞掉，用户以为全领到了。部分成功**不上抛**（上抛会让整轮
+     * 报成"失败"，而实际已领到 7 项的分），故用本字段承载。
+     */
+    errors?: string[];
+    /**
+     * 需要用户**手动操作**才能完成的任务 key（服务端拒绝自动完成）。可选。
+     *
+     * ⚠️ 存在的理由（2026-11-01 协议审查）：magicrew 的 `first_ai_work` 固定回
+     * `9303`「该新人引导任务不支持手动完成」—— 必须真发一条消息才置位。
+     * 旧实现把它塞进 {@link skipped}，于是前端显示「1 个此前已完成」，
+     * 而它**既没完成也没领到分** —— 典型的「把没做写成做过」。
+     * ⇒ 单列一个字段，前端据此渲染「需手动完成」而不是「已完成」。
+     */
+    manualRequired?: string[];
 }
 /**
  * ========================================
@@ -1194,6 +1541,17 @@ export interface RpcModelListRequest {
 export interface RpcModelListEntry {
     id: string;
     name: string;
+    /**
+     * 模型介绍（适配器从远端读到的原文，如 CodeArts 的
+     * `【限时体验】许愿式编程一键成真`）。
+     *
+     * ⚠️ **缺失 = 该家没下发介绍**（不是空介绍）：客户端据此决定要不要画第二行，
+     * 缺失时逐字节保持旧布局（与全仓「未知不编造」同一条约定）。
+     *
+     * ⚠️ 文案是**上游的**：既不裁 `【限时体验】` 之类前缀，也不改写措辞 ——
+     * 它不代表我们能推断活动时间（时间窗口得看 `billing_discounts` 那类字段）。
+     */
+    description?: string;
     /** true = 已关闭（不出现在对话框的模型选择里）。 */
     disabled: boolean;
     /**
@@ -1216,6 +1574,24 @@ export interface RpcModelListEntry {
      * 恢复路径。这是「误判代价不对称」的必然要求：能藏，但必须能找回。
      */
     dead: boolean;
+    /**
+     * `true` = 该模型**只由 benefit（免费额度）通道提供**（Gitee issue IKJOF7）。
+     *
+     * ⚠️ **缺失 = 不该下这个判断**，既不是 `false` 也不是「确认不需要福利包」：
+     * 判据是远端 `opengw gateway/config` 的 benefit 集合，而冷缓存 / 远端降级时
+     * 那份集合是「**未确认**」。把「未确认」渲染成任何一种标记都会在冷启动那一帧
+     * 给每条模型挂错提示（与 `dead-model-store.ts` 的「拿读不到反推已下架」同型）。
+     *
+     * ⚠️ 只有 `codearts` 会写这个字段（benefit 是它独占的概念），其余供应商恒缺失。
+     *
+     * ## 为什么值得占一个字段
+     *
+     * 这类模型不带 `maas_type: benefit` 头会回 `002002009.404 The model is not
+     * registered`，而纯积分制账号没有福利包 ⇒ 最终错误与「模型名写错」**同形**，
+     * 用户看不出真正原因是「要走福利通道」。设置页标一句「需福利包」就把这条
+     * 因果讲清楚了。
+     */
+    benefitOnly?: boolean;
 }
 /** RPC: 列出某 provider 的模型响应 */
 export interface RpcModelListResponse {
@@ -1464,8 +1840,19 @@ export interface RpcModelSetAllDisabledRequest {
      *
      * - `true`（默认）：维持既有语义 —— 「关闭全部模型」**等价于**「关闭该供应商」
      *   （既有供应商级开关 `provider.setEnabled(false)` 走的是同一条路径）。
-     * - `false`：**只**改模型黑名单，**不**落意图 ⇒ 供应商仍「已打开」、账号仍可用、
-     *   只是这些模型从选择器里消失。
+     * - `false`：**只**改模型黑名单，**不动**供应商的关闭意图。
+     *
+     * ⚠️⚠️ **`false` 的语义是「不动」，不是「清除」**（2026-11-04 修正）：
+     * 早先的实现把 `false` 落成 `delete providerClosed[provider]`，于是「模型列表屏
+     * 点一次全关」会**静默删掉**用户此前用「关闭供应商」设下的意图 —— 等目录变长
+     * （插件更新 / 上游新增模型）派生判据失配，那家供应商就**自己变回「启用」**。
+     * 真机现场：`state.json` 里 `providerClosed` 只剩 `{accio:true}`，818 条黑名单
+     * 却对应 29 家 —— 靠「关闭供应商」关过的其它家全都不见了。
+     *
+     * ⇒ 现在传 `false` 时内部走三态的 `'keep'`（**连 `providerClosedCache` 的浅拷贝
+     * 都不做**），已有关闭意图**原样保留** ⇒ 供应商仍「已关闭」、账号仍不可用。
+     * 「清除意图」是**打开供应商**的职责，走 `clearModelsWithProviderClosed`
+     *（`provider.setEnabled(true)`），**不**由本开关承担。
      *
      * ⚠️ **缺省即 `true`**：既有调用方（`provider.setEnabled(false)` 与既有的
      * 「模型列表」屏的「关闭全部」）的语义**逐字不变**。
@@ -1491,6 +1878,14 @@ export interface RpcModelSetDisabledManyRequest {
     provider: string;
     modelIds: string[];
     disabled: boolean;
+    /**
+     * 关闭方向是否同时落「供应商关闭」意图。默认 `true`。
+     *
+     * ⚠ 与 {@link RpcModelSetAllDisabledRequest.closeProvider} 同一条契约 ——
+     * 两个入口写的是同一张黑名单，不给这条就会出现「同一份黑名单状态经两个入口
+     * 得到不同意图」，随后打开任意模型时又被清掉，状态反向跳变。
+     */
+    closeProvider?: boolean;
 }
 /** RPC: 分组批量开关响应（回传写入后的完整黑名单，与其它两个开关端点同结构） */
 export type RpcModelSetDisabledManyResponse = RpcModelSetDisabledResponse;
@@ -1526,6 +1921,27 @@ export interface ProviderStatus {
      * 两者必须同步修改，否则「左侧说已关闭、账号联动说没全关」会自相矛盾。
      */
     closed: boolean;
+    /**
+     * 目录核实**失败**的原因（**可选** —— 只有「派生判据说已关闭、但核实腿
+     * 没能证明它」时才出现）。
+     *
+     * ⚠️⚠️ 这个字段是为了让 `closed: false` 不再与 `models.disabled === models.total`
+     * **自相矛盾**（2026-11-05 三审端到端 P1-2）。现场：
+     * ```
+     * provider.status = {"models":{"total":2,"disabled":2},"closed":false}
+     * ```
+     * 界面显示「已关闭 2」，开关却是「已打开」；用户点开关 ⇒ `provider.setEnabled(false)`
+     * 返回「没有可关闭的模型：<远端原因>」⇒ **三者矛盾且用户拿不到原因**。
+     *
+     * 两条腿的语义：
+     * - `closed: false` 是**保守**的（目录不完整时不敢报「已关闭」，否则会出现
+     *   IKJW33 那种「界面说关了、模型却仍可选」）；
+     * - `verifyFailed` 说明**为什么没能证明** —— 冷帧（`notReady`）与远端读失败
+     *   （`remoteError`）两种形态用户动作不同（前者等重试、后者查网络）。
+     *
+     * ⚠️ 字段缺席 = 核实成功或未需要核实。
+     */
+    verifyFailed?: string;
     /**
      * 目录健康快照（**可选** —— 只有目录来自**多个外部来源**的适配器实现它）。
      *
@@ -1612,6 +2028,13 @@ export interface RpcProviderSetEnabledResponse {
  */
 export interface RpcGetProviderOrderResponse {
     order: string[];
+    /**
+     * 左侧 rail 的「已关闭」组是否跟随 `order`（opt-in，缺省关闭）。
+     *
+     * 与 `order` 同一次读取返回，避免第二个往返。「供应商开关」弹窗自
+     * 2026-10-26 起**无条件**跟随 `order`，不受本字段影响。
+     */
+    closedFollowsOrder: boolean;
 }
 /**
  * RPC: 写入供应商自定义显示顺序。
@@ -1622,6 +2045,19 @@ export interface RpcGetProviderOrderResponse {
  */
 export interface RpcSetProviderOrderRequest {
     order: string[];
+}
+/**
+ * RPC: 打开/关闭「已关闭供应商跟随手动排序」（opt-in，缺省关闭）。
+ *
+ * 只影响左侧 rail 的「已关闭」组展示顺序；不改任何供应商的开关状态、
+ * 分组判据或持久化的 `providerOrder` 本身。
+ */
+export interface RpcSetClosedProviderFollowsOrderRequest {
+    enabled: boolean;
+}
+/** RPC: 该开关的最新落盘值（客户端以它为准，不做乐观更新）。 */
+export interface RpcSetClosedProviderFollowsOrderResponse {
+    enabled: boolean;
 }
 /**
  * RPC: 本机 OpenAI 网关状态。
@@ -1703,6 +2139,17 @@ export interface RpcGatewayStatusResponse {
      * - `factory-missing`：插件装配异常，压根没有可用的网关实例工厂
      */
     lastError: RpcGatewayLastError | null;
+    /**
+     * 对外地址（env `DSH_OPENAI_GATEWAY_PUBLIC_URL` 的解析结果），非法值降级为 `null`。
+     *
+     * ⚠️ **必填**（不是 `?`）：三个网关 RPC（`gateway.getEnabled` /
+     * `gateway.setEnabled` / `gateway.setAllowLan`）都必须回传它 —— 客户端
+     * `setGatewayStatus(res)` 拿到响应就整份覆盖本地状态（`plugin-src/client/jet-hub.js`
+     * 三处），漏一处 ⇒ 用户拨一下开关，面板就把该字段冲成 `undefined`，地址退回
+     * `0.0.0.0` 并重新弹出「把 0.0.0.0 换成本机局域网 IP」的提示（PR #54 审计 P1）。
+     * 写成必填，新增构造点漏字段时由 `tsc` 拦下，不再靠人记。
+     */
+    publicUrl: string | null;
 }
 /** 网关「期望运行但未监听」的结构化原因（见 {@link RpcGatewayStatusResponse.lastError}）。 */
 export interface RpcGatewayLastError {
@@ -1785,6 +2232,50 @@ export interface RpcGatewaySetEnabledRequest {
 export interface RpcGatewaySetAllowLanRequest {
     allowLan: boolean;
 }
+/**
+ * RPC: 「默认取最强思考档」开关的读取响应（2026-11-11）。
+ *
+ * 开 = 在模型选择器里选完模型后，思考强度自动落在该模型支持的最高档；
+ * 关 = 逐字节回到改动前的行为（各家适配器自己声明的 `defaultEffort`）。
+ */
+export interface RpcReasoningDefaultGetEnabledResponse {
+    enabled: boolean;
+}
+/** RPC: 「默认取最强思考档」开关写入请求。 */
+export interface RpcReasoningDefaultSetEnabledRequest {
+    enabled: boolean;
+}
+/**
+ * RPC: 「默认取最强思考档」开关写入响应。
+ *
+ * ⚠️ 回传的是**落盘后重读的值**，不是请求里的值 —— 与 `gateway.setEnabled`
+ * 同取向：客户端一律以后端回传为准，不做乐观更新。
+ */
+export interface RpcReasoningDefaultSetEnabledResponse {
+    enabled: boolean;
+}
+/**
+ * RPC: 「新建账号时自动打开浏览器授权页」开关的读取响应（2026-11-23）。
+ *
+ * 开（默认）= 点「+ 新建账号」后宿主 / 客户端自动打开授权页；
+ * 关 = 不自动开窗，把授权链接复制到剪贴板并显示在账号面板里。
+ */
+export interface RpcLoginPreferencesGetEnabledResponse {
+    enabled: boolean;
+}
+/** RPC: 「新建账号时自动打开浏览器授权页」开关写入请求。 */
+export interface RpcLoginPreferencesSetEnabledRequest {
+    enabled: boolean;
+}
+/**
+ * RPC: 「新建账号时自动打开浏览器授权页」开关写入响应。
+ *
+ * ⚠️ 回传的是**落盘后重读的值**，不是请求里的值 —— 与 `gateway.setEnabled`
+ * 同取向：客户端一律以后端回传为准，不做乐观更新。
+ */
+export interface RpcLoginPreferencesSetEnabledResponse {
+    enabled: boolean;
+}
 /** RPC: 「渠道原生搜索」开关的读取响应。 */
 export interface RpcNativeSearchGetEnabledResponse {
     /** `true` = 支持原生搜索的渠道走自己后端的搜索接口；`false` = 全部回官方搜索。 */
@@ -1802,6 +2293,230 @@ export interface RpcNativeSearchSetEnabledRequest {
  */
 export interface RpcNativeSearchSetEnabledResponse {
     enabled: boolean;
+}
+/** RPC: 「ZCode 会话负载均衡」开关的读取响应。 */
+export interface RpcSessionBalanceGetEnabledResponse {
+    /**
+     * `true` = ZCode 多账号按 DSH sessionId 做会话亲和（无 sessionId 随机分摊）；
+     * `false` = 回到「手动顺序首个可用账号」的既有语义。
+     */
+    enabled: boolean;
+}
+/** RPC: 「ZCode 会话负载均衡」开关写入请求。 */
+export interface RpcSessionBalanceSetEnabledRequest {
+    enabled: boolean;
+}
+/**
+ * RPC: 「ZCode 会话负载均衡」开关写入响应。
+ *
+ * ⚠️ 回传的是**落盘后重读的值**，不是请求里的值 —— 与 `nativeSearch.setEnabled`
+ * 同取向：客户端一律以后端回传为准，不做乐观更新。
+ */
+export interface RpcSessionBalanceSetEnabledResponse {
+    enabled: boolean;
+}
+/**
+ * RPC: 「严格手动顺序」开关的读取请求（按 provider 维度）。
+ *
+ * ⚠️ **必须带 `provider`**：它是**按渠道的稀疏表**（`buddy` 开了不影响
+ * `qodercn`），不是全局布尔。看完 {@link RpcSessionBalanceGetEnabledResponse}
+ * 那条的读者很容易以为可以省掉这个字段 —— 省掉就只能返回「全体」，而面板
+ * 每张卡片的开关语义是「只改这一家」。
+ */
+export interface RpcStrictManualOrderGetRequest {
+    provider: string;
+}
+/** RPC: 「严格手动顺序」开关的读取响应。 */
+export interface RpcStrictManualOrderGetResponse {
+    /**
+     * `true` = 拖拽顺序是**唯一**的选号优先级（档位只当可用性判据）；
+     * `false`（缺键默认）= 余额分档优先、档内才看手动顺序（升级前行为）。
+     */
+    enabled: boolean;
+}
+/** RPC: 「严格手动顺序」开关写入请求。 */
+export interface RpcStrictManualOrderSetRequest {
+    provider: string;
+    enabled: boolean;
+}
+/**
+ * RPC: 「严格手动顺序」开关写入响应。
+ *
+ * ⚠️ 回传的是**落盘后重读的值**，不是请求里的值 —— 与 `sessionBalance.setEnabled`
+ * 同取向：客户端一律以后端回传为准，不做乐观更新。
+ */
+export interface RpcStrictManualOrderSetResponse {
+    enabled: boolean;
+}
+/**
+ * RPC: per-provider 积分分档窗口的**读取**请求。
+ *
+ * 用于面板「分档窗口」弹窗：打开时读一次，显示当前生效的两条线与来源。
+ */
+export interface RpcCreditWindowGetRequest {
+    provider: string;
+}
+/**
+ * RPC: per-provider 积分分档窗口的**响应**（读写共用）。
+ *
+ * ## ⚠️ 三个字段缺一不可
+ *
+ * | 字段 | 用途 | 缺了会怎样 |
+ * |---|---|---|
+ * | `windowDays` / `imminentDays` | 弹窗输入框的预填值 + 面板分档 | 输入框空白、三档分色错 |
+ * | `source` | 弹窗显示「当前用的是哪一级」 | 用户分不清「我设的 7 天」与「环境变量恰好 7 天」|
+ * | `clamped` | 提示「原填 N 已被钳制为 M」 | **静默改写用户输入**（本仓明令禁止）|
+ */
+export interface RpcCreditWindowResponse {
+    /**
+     * 当前生效的「短期窗口」（天）：距过期 **≤** 此值算「短期」。
+     *
+     * ⚠️ 这是**钳制后**的生效值，不是用户原始输入。
+     */
+    windowDays: number;
+    /**
+     * 当前生效的「临期窗口」（天）：距过期 **<** 此值算「临期」。
+     *
+     * ⚠️ 恒 `<= windowDays`（临期 ⊂ 短期，倒挂会让「短期」段变负）。
+     */
+    imminentDays: number;
+    /**
+     * 这一对值来自哪一级。
+     *
+     * - `'setting'` = 本渠道单独设置（覆盖了下一级）
+     * - `'env'` = 环境变量
+     * - `'default'` = 内置默认（15 / 5）
+     */
+    source: 'setting' | 'env' | 'default';
+    /**
+     * `imminentDays` 是否被**钳制**过（用户填的临期 > 短期）。
+     *
+     * ⚠️ 弹窗必须据此提示「原填 N 天，已钳制为 M 天」——
+     * 静默改写会让用户以为保存失败或行为异常。
+     */
+    clamped: boolean;
+    /**
+     * ★★★ **临期档的积分下限**（2026-11-27 用户需求）。
+     *
+     * `0` = 关闭（不降级）。
+     *
+     * ⚠️⚠️ **必须回传**（上游审计 D2）：不回传 ⇒ 面板回填恒空 ⇒
+     * 用户看不到自己设过的阈值，而且**清不掉它**（清除判据依赖这个值）。
+     */
+    imminentFloor?: number;
+    /** ★★★ **短期档的积分下限**（同上）。`0` = 关闭。 */
+    expiringFloor?: number;
+}
+/**
+ * RPC: per-provider 积分分档窗口的**写入**请求。
+ *
+ * ## ⚠️ 三态语义（`undefined` 与 `0` 必须分清）
+ *
+ * | 传入 | 结果 |
+ * |---|---|
+ * | 两个字段都 `undefined` / 都省略 | **删除本渠道设置**（回落环境变量/默认）|
+ * | `windowDays: 7, imminentDays: 3` | 存 7 / 3 |
+ * | `windowDays: 0` | **合法**（关掉「短期」档 ⇒ 全部算永久）|
+ * | `imminentDays: 0` | **合法**（关掉「临期」档 ⇒ 全部落「短期」）|
+ *
+ * ⚠️ 无法用 `null` 表达「清除」：JSON 的 `null` 到这里是 `null` 而非
+ * `undefined`，两者都按「未提供」处理（保守：不会误清用户设置）。
+ *
+ * ⚠️ 只传一个字段时，另一个**保持原值**（不是清空）—— 弹窗总是两个都传，
+ * 但允许「只清一项」的调用方。
+ */
+/**
+ * ★ RPC: 档次窗口用的「可选模型 + 思考强度」清单（2026-11-23）。
+ *
+ * ## 为什么单独开一个端点
+ *
+ * `model.list` 的返回形状是「设置页的完整目录」，不含 `efforts`；
+ * 而档次窗口只需要「**已启用**的模型 + 它们的思考档位」这一小块。
+ *
+ * ⚠️ 不复用 `model.list`：那会让设置页的响应跟着膨胀（它已有 20+ 字段），
+ * 且「已启用」这条过滤与设置页的「全部 + 禁用标记」语义不同。
+ */
+export interface RpcCreditWindowModelsRequest {
+    provider: string;
+}
+/**
+ * 一个可选模型。
+ */
+export interface RpcCreditWindowModelEntry {
+    /** 模型 id（写进 `subagent.model` 的值）。 */
+    id: string;
+    /** 展示名（列表里显示的文字，含计费倍率后缀）。 */
+    name: string;
+    /**
+     * 该模型的思考档位（弱 → 强）。
+     *
+     * ⚠️ 空数组 = 该模型**不支持**思考 ⇒ UI 不渲染强度下拉。
+     */
+    efforts: ReadonlyArray<{
+        id: string;
+        name: string;
+    }>;
+    /** 默认档位（渠道或上游给的）。`undefined` = 没有默认，UI 取 `efforts` 的**最后一档**（最强）。 */
+    defaultEffort?: string;
+}
+/** RPC: 档次窗口可选模型清单响应。 */
+export interface RpcCreditWindowModelsResponse {
+    models: RpcCreditWindowModelEntry[];
+    /**
+     * 该渠道设置里的「默认最高档」策略是否开启。
+     *
+     * ⚠️ `true` ⇒ UI 的强度下拉默认选 `efforts` 的**最后一档**；
+     * `false` ⇒ 用模型自己的 `defaultEffort`。
+     */
+    preferHighestEffort?: boolean;
+}
+export interface RpcCreditWindowSetRequest {
+    provider: string;
+    windowDays?: number;
+    imminentDays?: number;
+    /**
+     * ★★★ **临期档的积分下限**（2026-11-27 用户需求）。
+     *
+     * 临期剩余 **≤ 该值** ⇒ 不算临期 ⇒ 降级按「短期」排队。
+     *
+     * | 传入 | 行为 |
+     * |---|---|
+     * | `undefined`（不传该键）| **不动**（合并语义，与 `windowDays` 一致）|
+     * | **`0`** | **关掉阈值**（用户主动清除）|
+     * | `> 0` | 设该下限 |
+     *
+     * ⚠️⚠️ **`0` 与「不传」是两件事**：前者是用户的清除意图，后者是「这次没提它」。
+     *   若把 `0` 也当成「不传」，用户**永远关不掉已设的阈值**
+     *   （面板空着、实际还在降级）—— 这是「保存了但没生效」的经典形态。
+     */
+    imminentFloor?: number;
+    /** ★★★ **短期档的积分下限**（同上）。语义逐字相同。 */
+    expiringFloor?: number;
+    /**
+     * ★ 子代理专属设置（2026-11-23）。
+     *
+     * `undefined` = **不动**它（合并语义）；传 `null` = **清除**它。
+     * ⚠️ 与 `windowDays` / `imminentDays` 的「undefined = 不动」一致 ——
+     * 用户在「子代理」那块点保存，不该顺带把窗口天数重置。
+     */
+    subagent?: RpcSubagentRotationSetting | null;
+}
+/**
+ * ★ 子代理设置的 RPC 形状（2026-11-23）。
+ *
+ * ⚠️ 与 `SubagentRotationSetting` **字段一致但不复用同一个类型**：
+ * RPC 层要能表达「非法值」以便端点做**严格校验**并回 `bad-request`
+ *（用户 2026-11-23 的要求：非法值不得静默丢弃）。
+ */
+export interface RpcSubagentRotationSetting {
+    /** 起点策略：`follow` / `sequence` / `reverse` / `hash` / `fixed`。 */
+    startMode?: string;
+    /** `fixed` 模式的账号位次（1-based）。 */
+    fixedPosition?: number;
+    /** 子代理模型 id（本 provider 内）。 */
+    model?: string;
+    /** 思考强度 id（模型声明的渐之一）。 */
+    reasoningEffort?: string;
 }
 /**
  * RPC: 「面板入口」的读取响应（插件详情页设置卡片里的下拉）。
@@ -1901,6 +2616,14 @@ export interface LoginFlowOptions {
     maxAttempts?: number;
     /** 登录流程选择：'oauth'（默认）或 'ticket'（旧流程回退）。 */
     flow?: 'oauth' | 'ticket';
+    /**
+     * 回调等待预算（毫秒）；默认 180 秒。
+     *
+     * ⚠️ 只为**可测**而存在：超时后必须把收码器标记为已结算，否则用户粘回来的
+     * 链接会被接受并回「成功」（PR #57 正向审计 P3-8）。没有这个入口就只能
+     * 真等 180 秒，超时分支的守卫等于没有。
+     */
+    callbackTimeoutMs?: number;
 }
 /**
  * buddy (腾讯 CodeBuddy) 凭据，存储在 BUDDY_ACCESS_TOKEN 下。
@@ -2137,6 +2860,13 @@ export interface RpcUsageBadgePlanReading {
     name: string;
     remaining: number;
     total: number;
+    /**
+     * `total` 是否是上游真实下发的周期总额（同 {@link CreditPackage.totalKnown}）。
+     *
+     * `false` = 上游只给当前余额 ⇒ 客户端**不得**把两者并列显示
+     * （否则 `100/100 → 98/98` 的假分母会从积分区漏到套餐区）。
+     */
+    totalKnown?: boolean;
     /** 额度单位（`credits` / `token`），渲染标签与数字格式化都按它走。 */
     unit: string;
     /** 扣费截止（毫秒）；缺省 = 服务端未下发（**不是**已过期）。 */
@@ -2172,6 +2902,19 @@ export interface RpcUsageBadgeResponse {
     disabledCount: number;
     /** 临时 / 长期分桶的窗口天数（沿用 `credits.balances` 的口径）。 */
     windowDays?: number;
+    /** 「临期」子窗口天数（与 {@link windowDays} 同生共死，缺省时前端退化成三段）。 */
+    imminentDays?: number;
+    /**
+     * 该 provider 当前是否「**锁定永久积分**」。
+     *
+     * ⚠️ 2026-11-18 补（真实缺陷）：客户端「可用积分 = 短期 + 临期」的显示
+     *    完全依赖本字段（`value.locked`），但徽标响应此前**从未回传它**
+     *    ⇒ 用户明明在面板里锁定，胶囊与弹窗右上角的「可用/总」始终不出现。
+     *
+     * - `true`  ⇒ 显示「可用 X / 总 Y」
+     * - `false` / 缺省 ⇒ 只显示总计（未锁定时两者相等，多显示一组是噪音）
+     */
+    locked?: boolean;
     /** 订阅读数；该渠道没有订阅数据、或订阅查询失败时**整个字段缺席**。 */
     subscription?: RpcUsageBadgeSubscription;
     /** 当前生效的显示偏好（顺带回传，省一次往返）。 */
@@ -2241,9 +2984,19 @@ export interface RpcUsageBadgePreferenceResponse {
  * 数据来自进程内存的 `src/token-ledger.ts`：记账点在注册收敛层
  * （`llm-register-compat.ts` 的包装适配器），渠道由网关侧打标区分。
  * **重启即丢**（第 1 期不持久化），UI 需说明这一点而不是伪装成历史报表。
+ *
+ * ⚠️ **汇总与明细的范围不同**（2026-11-20 用户要求）：
+ * - `snapshot.totals` / `snapshot.channels[]` = **进程启动至今全部请求**（无上限）
+ * - `snapshot.entries[]` = 最近 {@link TOKEN_LEDGER_ENTRY_LIMIT} 条
+ *
+ * ⇒ 不要用 `entries` 求和去当汇总。
  */
 export interface RpcUsageTokenLedgerRequest {
-    /** 明细最多多少条；省略 = 服务端上限（`TOKEN_LEDGER_LIMIT`）。 */
+    /**
+     * **明细**最多多少条；省略 = 服务端上限（`TOKEN_LEDGER_ENTRY_LIMIT`，500）。
+     *
+     * ⚠️ 它只影响 `entries[]`，**不影响** `totals` / `channels[]`。
+     */
     limit?: number;
 }
 /** Token 账本快照响应（形状直透 `TokenLedgerSnapshot`，不另造一份平行类型）。 */
@@ -2282,13 +3035,14 @@ export interface RpcUsageTokenLedgerDeleteDayResponse {
     deleted: true;
 }
 /**
- * 「每日首次启动自动签到」的实时状态。
+ * 「每日定时自动签到」的实时状态。
  *
- * 语义要点（用户 2026-10-02 的需求：「每日第一次打开 DSH 可以按照这个状态是否
- * 自动签到，并记录签到状态，不多次重复触发」）：
+ * 语义要点：
  * - 开关是**全局**的（不分渠道），作用范围是**全部有账号的渠道**；
  * - 「今天」按 **UTC+8** 日界算（各渠道的每日额度都按 UTC+8 结算）；
- * - `lastDate` 就是「不多次重复触发」的凭据：等于今天 ⇒ 当天不再自动跑。
+ * - ★ 2026-10-18 起从「每日首次启动跑一次」改成**每天两个固定时刻**；
+ *   `lastSlot` 是「不多次重复触发」的新凭据：水位线之后的时段才需要跑。
+ *   ⚠️ 2026-10-31 重建（上一版随 `git reset --hard` 升级被清空）。
  */
 export interface RpcUsageAutoCheckinState {
     /**
@@ -2298,10 +3052,53 @@ export interface RpcUsageAutoCheckinState {
      * 与实现分家（那正是本 PR 审查发现的一处矛盾）。
      */
     enabled: boolean;
+    /**
+     * 「全部签到只包含已开启供应商」的生效值；true 时还要求至少一个启用账号。
+     * 默认 false，保留旧行为。旧宿主字段缺席时客户端不渲染该开关。
+     */
+    onlyOpenProviders: boolean;
+    /**
+     * 每天两个执行时刻（`HH:MM`，UTC+8，升序）。
+     *
+     * 用户 2026-10-18：「每天几点自动启动…一天两次实现无遗漏」—— 用**两个时段**
+     * 替代原先的「每日首次启动跑一次」，否则早上开过 DSH 后，21:00 才刷新额度的
+     * 渠道当天就再也领不到。
+     */
+    times: string[];
+    /**
+     * 随机浮动幅度（分钟）：0 = 精确按时刻执行；>0 = 每轮在 ±N 分钟内随机偏移。
+     *
+     * 用户 2026-10-31：「搞得像真人一样有时间波动」—— 固定到分钟的签到时刻是
+     * 明显的脚本特征。偏移**每轮重新抽**（不是每天固定一个偏移量，后者指纹依然稳定）。
+     */
+    jitterMinutes: number;
+    /**
+     * 已完成时段的**水位线**（`YYYY-MM-DD#HH:MM`）；空串 = 从未跑过。
+     *
+     * 含义：key 不大于它的时段都算已处理。故 `lastSlot` 落后于「已到点的最大
+     * 时段」时就该补跑 —— 这也是「DSH 没开时错过的那轮，启动后补跑」的判据。
+     */
+    lastSlot: string;
     /** 上次**完成**自动签到的 UTC+8 日期（`YYYY-MM-DD`）；空串 = 从未跑过。 */
     lastDate: string;
-    /** 今天是否已经自动签到过（`lastDate` 等于今天）。 */
+    /** 今天是否已经跑过至少一个时段（`lastSlot` 的日期部分是今天）。 */
     ranToday: boolean;
+    /**
+     * 下一次自动执行的毫秒时刻；0 = 不会执行（开关关闭）。
+     *
+     * ⚠️ 客户端渲染它时**必须区分三态**（非数字 = 宿主是旧代码 / `<=0` = 开关
+     * 关闭 / `>0` = 正常时刻）。把前两者混成一句「开关已关闭」会造成「开关明明
+     * 勾着却说已关闭」的自相矛盾（2026-10-18 真实报障）。
+     */
+    nextRunAt: number;
+    /**
+     * 正在**补领**的时段（`YYYY-MM-DD#HH:MM`）；空串 = 没有待补的渠道。
+     *
+     * ⚠️ 这是「逐渠道水位线」的对外投影：一个时段里只要还有渠道没证明「今天已处理」
+     * （典型：**10:00 才刷新额度**的 Qoder 在 10:00 之前那轮），本字段非空，宿主会
+     * 按退避**只重试那些渠道**，而不是等下一个时段。面板据此显示「N 个渠道待补」。
+     */
+    pendingSlot: string;
     /** 正在执行中（刚打开开关会立刻跑一轮，此时为 true）。 */
     running: boolean;
     /** 上次结果摘要（中文短句，展示在状态灯提示里）。 */
@@ -2326,6 +3123,18 @@ export interface RpcUsageAutoCheckinState {
      *（否则用户关过一次就再也看不到新结果了）。
      */
     dismissed: boolean;
+    /**
+     * ★ 豆包「自动签到」开关的**生效值**（2026-11-22 用户需求：「面板里面加个
+     * 豆包自动签到的开关」）。
+     *
+     * 语义是**三态**的结果值：`AutoCheckinDoc.doubaoEnabled` 有值时以用户的表态
+     * 为准，缺席则跟随 registry 的 `autoCheckinExcluded`（见 `doubaoCheckinEnabled()`）。
+     * 客户端直接照它渲染勾选态，**不要自己再算一遍默认值**。
+     *
+     * ⚠️ 宿主是**旧代码**时本字段缺席：客户端必须按「不渲染这个开关」处理，
+     * 不能当成 `false` —— 那会让用户看到「开关关着」、而豆包其实在自动跑。
+     */
+    doubaoCheckinEnabled: boolean;
 }
 /**
  * RPC: 读写「每日首次启动自动签到」开关，以及关闭常驻状态文字。
@@ -2341,6 +3150,20 @@ export interface RpcUsageAutoCheckinState {
  */
 export interface RpcUsageAutoCheckinRequest {
     enabled?: boolean;
+    /** opt-in：全部签到只包含已开启且至少有一个启用账号的供应商。 */
+    onlyOpenProviders?: boolean;
+    /**
+     * 改写两个执行时刻（`HH:MM`，UTC+8）。
+     *
+     * ⚠️ 必须**恰好两项**、格式合法、互不相同 —— 任一不满足都回 `bad-request`，
+     * 不做静默回落（回落会让「设置没生效」看起来像「保存成功」）。
+     */
+    times?: string[];
+    /**
+     * 随机浮动幅度（分钟，0–120）。省略 = **不改动**（与 `times` 语义独立）。
+     * 给出但非法（负数 / 非数字 / 超上限）⇒ `bad-request`，不静默回落。
+     */
+    jitterMinutes?: number;
     dismiss?: boolean;
 }
 /** RPC: 自动签到开关响应（回显写入后的生效状态）。 */

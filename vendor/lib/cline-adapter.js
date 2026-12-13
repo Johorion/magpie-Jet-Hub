@@ -26,7 +26,8 @@
  * ⚠️ 免费资格是**服务端动态下发**的（`recommended-models` 的 `free` 数组），
  * 故本适配器**不硬编码任何免费模型名** —— 与 CodeArts benefit 集合同约定。
  */
-import { LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm';
+import { LlmError } from './llm-error-compat.js';
+import { LlmAdapter, ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import { createModelCatalog } from './model-catalog.js';
 import { clineExhaustedAdvice, clineRateLimitResetAt, parseClineRateLimitHint, recordsClineRateLimit, } from './cline-rate-limit.js';
 import { RemoteCatalogGate } from './remote-catalog-gate.js';
@@ -35,7 +36,7 @@ import { isClineExpired, clineHeaders } from './cline.js';
 import { clineDisplayName, hasClineRemoteModels, loadClineModels, } from './cline-models.js';
 import { CLINE, CLINE_CHAT_PATH, CLINE_DEFAULT_REASONING_EFFORT, CLINE_REASONING_EFFORTS, } from './cline-product.js';
 import { projectRequestImage } from './image-budget.js';
-import { applyModelsDevCatalog, makeClineModelsDevLoader } from './cline-models-dev.js';
+import { applyModelsDevCatalog, makeClineModelsDevLoader, stripClineSnapshotSuffix } from './cline-models-dev.js';
 import { parseClineRouting } from './cline-routing.js';
 import { recordClineRequest } from './cline-request-log.js';
 import { registerAdapterIdempotent, } from './llm-register-compat.js';
@@ -312,9 +313,42 @@ export class ClineAdapter extends LlmAdapter {
      * ⚠️ **方向仍是保守**：未知**不放行**图片（见 `stream()` 的门禁），
      * 只是不再谎报「不支持」。
      */
+    /**
+     * 快照后缀模型（`-1017`）在目录里的**基底条目**；无后缀或基底不存在返回 undefined。
+     *
+     * ⚠️ 只用于「本条目能力字段缺席」时回退，见 `toCatalogEntry` / `inputModalitiesFor`。
+     */
+    baseCatalogEntryFor(id) {
+        const baseId = stripClineSnapshotSuffix(id);
+        if (baseId === id)
+            return undefined;
+        const source = this.remoteModels ?? this.fallbackCatalog();
+        const primary = this.catalogIndexFor(source).get(baseId);
+        if (primary !== undefined)
+            return primary;
+        // ⚠️ 远端目录已取到、但基底只存在于**静态兜底表**时也要回退（与 qoder 的
+        // 「远端 ∪ 静态表」同口径）；否则这类后缀模型仍会被读成「能力未知」。
+        const fallback = this.fallbackCatalog();
+        if (fallback === source)
+            return undefined;
+        return this.catalogIndexFor(fallback).get(baseId);
+    }
     inputModalitiesFor(model) {
         const source = this.remoteModels ?? this.fallbackCatalog();
-        const entry = this.catalogIndexFor(source).get(model);
+        const index = this.catalogIndexFor(source);
+        let entry = index.get(model);
+        /**
+         * ⚠️ **带日期/快照后缀的模型要回退到基底条目**（2026-11-03 issue #18）：
+         * 上游常发 `qwen2.5-coder-7b-instruct-1017`，而 models.dev 只登记基底 id。
+         * 精确匹配失败会让 `supportsImage` 变成「未知」⇒ 宿主放行图片，发到不支持
+         * 图的服务端；`contextWindow` 也会一起丢。
+         *
+         * ⚠️ 只在「后缀模型自己的条目没有明确结论」时回退：本地兜底表/网关若对
+         * 这个快照给了显式值，那才是权威（策展数据优先于社区目录）。
+         */
+        if (entry?.supportsImage === undefined) {
+            entry = this.baseCatalogEntryFor(model) ?? entry;
+        }
         // ⚠️ 必须判 `=== undefined`（**字段缺席**）而不是 `!== true`：
         // 后者把「明确 false」与「没这条记录」压成同一结果，正是本条要修的形态。
         if (entry?.supportsImage === undefined)
@@ -461,6 +495,19 @@ export class ClineAdapter extends LlmAdapter {
                 // 与「merged 里有没有补进条目」无关 —— 上游确实没有 cline-pass 块时
                 // 读到的是空表，那同样属于「已就绪」，不该无限重试。
                 this.remoteComplete = complete && this.modelsDev !== undefined;
+                /**
+                 * ★ **落盘（SWR 写盘那一半）** —— 2026-11-20，与 `buddy-adapter` 同款。
+                 *
+                 * ⚠️⚠️ **cline 是「残缺不能落盘」这条约束最要紧的一家**：它有**三个**
+                 * 独立来源（`recommended-models` + `/api/v1/models` + models.dev）。
+                 * 只拿到其中两个就落盘 ⇒ 下次启动读到残缺目录 ⇒ 那 466 条按量计费模型
+                 * **永久消失**（只能删缓存文件才能恢复）。这正是 issue IKJVTF 的形态。
+                 *
+                 * ⇒ 必须判 `remoteComplete`（= `complete && modelsDev 已读到`）。
+                 */
+                if (this.remoteComplete) {
+                    this.catalog.rememberForDisk?.(this.syncCatalogEntries());
+                }
                 return { got: true, complete: this.remoteComplete };
             }
             catch (error) {
@@ -561,6 +608,18 @@ export class ClineAdapter extends LlmAdapter {
      */
     toCatalogEntry(model) {
         const maxTokens = clampClineMaxTokens(model.maxTokens);
+        /**
+         * issue #18：带快照后缀的模型（`...-1017`）在目录里可能没有自己的能力字段。
+         * 此时回退到**基底条目**（同一份 catalogIndex，O(1)），否则
+         * `supportsImage` 会被读成「未知」⇒ 宿主放行图片，`contextWindow` 也会丢。
+         *
+         * ⚠️ 只在字段**缺席**时回退；显式的 true/false 是权威（本地/策展优先）。
+         */
+        const base = model.supportsImage === undefined || model.contextWindow === undefined
+            ? this.baseCatalogEntryFor(model.id)
+            : undefined;
+        const supportsImage = model.supportsImage ?? base?.supportsImage;
+        const contextWindow = model.contextWindow ?? base?.contextWindow;
         return {
             id: model.id,
             // 免费标记拼进 `name`（**不是** `description`）：composer 的模型切换菜单
@@ -574,10 +633,10 @@ export class ClineAdapter extends LlmAdapter {
             // ⚠️⚠️ 三态（issue IKKZUG）：`supportsImage` **缺席** = 未知 ⇒ 必须
             // **省略** `inputModalities` 字段（宿主契约 `absent means unknown`），
             // 报 `['text']` 会让 DSH 把图片静默投影成占位文本。
-            ...(model.supportsImage === undefined
+            ...(supportsImage === undefined
                 ? {}
-                : { inputModalities: model.supportsImage ? ['text', 'image'] : ['text'] }),
-            ...model.contextWindow !== undefined ? { contextWindow: model.contextWindow } : {},
+                : { inputModalities: supportsImage ? ['text', 'image'] : ['text'] }),
+            ...contextWindow !== undefined ? { contextWindow } : {},
             ...maxTokens !== undefined ? { maxTokens } : {},
             isFree: model.isFree,
             reasoning: {
@@ -709,10 +768,10 @@ export class ClineAdapter extends LlmAdapter {
             }
         }
         // 1. 获取凭据（过期则先静默续期）
-        let credential = await this.options.resolveCredential(options.model);
+        let credential = await this.options.resolveCredential(options.model, options.sessionId);
         if (credential === undefined || isClineExpired(credential)) {
             await this.options.refresh();
-            credential = await this.options.resolveCredential(options.model);
+            credential = await this.options.resolveCredential(options.model, options.sessionId);
         }
         if (credential === undefined || credential.access_token.length === 0) {
             throw new LlmError('cline: no usable credential; log in first', 'MISSING_CREDENTIAL');
@@ -791,7 +850,7 @@ export class ClineAdapter extends LlmAdapter {
                 throw new LlmError(`cline: ${errorDetail(forbiddenText)}`, 'PERMISSION_DENIED', { status: response.status });
             }
             await this.options.refresh();
-            const refreshed = await this.options.resolveCredential(options.model);
+            const refreshed = await this.options.resolveCredential(options.model, options.sessionId);
             if (refreshed === undefined || refreshed.access_token.length === 0) {
                 throw new LlmError('cline: credential expired and refresh failed', 'AUTH', { status: response.status });
             }

@@ -36,8 +36,10 @@
  * 里面不含「按 now 现算」的成分，所以它没有这个问题 —— 不是漏改。
  */
 import { fetchCreditBalance } from './credits.js';
-import { buddyExpiringWindowDays, buddyBalanceTier, buddyTierUsable, rankBuddyAccountsByBalance, splitBuddyCreditsByExpiry, } from './buddy-balance-rank.js';
+import { buddyBalanceTier, BUDDY_BALANCE_TIER, buddyTierUsable, rankBuddyAccountsByBalance, rankBuddyAccountsByManualOrder, resolveImminentWindowMs, rotateFromPreferred, splitBuddyCreditsByExpiry, } from './buddy-balance-rank.js';
+import { resolveCreditWindow } from './credit-window.js';
 /** 余额缓存 TTL（毫秒），与 Loomy 同值。 */
+const DAY_MS = 24 * 60 * 60 * 1000;
 export const BUDDY_BALANCE_CACHE_TTL_MS = 60_000;
 /**
  * **失败**结果的缓存 TTL（毫秒）—— 比成功短一个数量级。
@@ -73,11 +75,87 @@ export class BuddyBalanceSelector {
     /**
      * 当前生效的「临时积分」窗口（毫秒）。
      *
-     * ⚠️ **每次调用都重新解析环境变量**，不能缓存：窗口可被用户随时改，
+     * ⚠️ **每次调用都重新解析**，不能缓存：窗口可被用户随时改，
      * 而提示文案与选号判据必须取同一个值 —— 缓存会让两者在不同时刻分裂。
+     *
+     * ⚠️⚠️ **2026-11-19 起改为 per-provider**：取值走 `resolveCreditWindow`
+     * （全仓唯一取值点），优先级 = 本渠道设置 > 环境变量 > 内置默认。
+     * 这样用户在面板弹窗里保存后**立刻**对后续请求生效
+     *（不需要重启 / 重选模型 / 切会话）。
+     *
+     * ⚠️ `deps.windowMs` 仍是**显式覆盖的逃生门**（单测与特殊渠道用）：
+     * 它一旦注入就**完全绕开** per-provider 逻辑 —— 这是刻意的，
+     * 否则单测无法把窗口固定成确定值。
+     * ⚠️ **绝不能**把 per-provider 的值写进 `deps.windowMs`：
+     * 那是构造期字段，写进去就永久固定，保存后不再生效。
      */
     windowMs() {
-        return this.deps.windowMs ?? buddyExpiringWindowDays() * 24 * 60 * 60 * 1000;
+        if (this.deps.windowMs !== undefined)
+            return this.deps.windowMs;
+        return this.resolvedWindow().windowDays * DAY_MS;
+    }
+    /**
+     * 当前生效的**完整窗口解析结果**（天 + 来源 + 是否钳制）。
+     *
+     * ⚠️ 与 {@link windowMs} / {@link imminentWindowMs} 共用同一份解析，
+     * 避免「毫秒版」与「天数版」两次调用时环境变量被中途改掉而分裂
+     *（`resolveCreditWindow` 内部会读两次 env，但都发生在同一次调用内）。
+     */
+    resolvedWindow() {
+        const providerId = this.deps.product.id ?? '';
+        return resolveCreditWindow(providerId, (provider) => this.deps.readCreditWindow?.(provider));
+    }
+    /**
+     * 当前生效的「临期」窗口（毫秒），**恒 ≤ `windowMs`**。
+     *
+     * ⚠️ 同样**每次调用都重新解析**（理由见 `windowMs()` 上方）：
+     * 一笔「5 天 + 30 秒」的余额，半分钟后就成了临期 ——
+     * 缓存这个值会让选号继续按「短期」处理一笔马上要作废的积分。
+     *
+     * ## ⚠️⚠️ 三层取值（2026-11-20 修真实缺陷）
+     *
+     * ```
+     * deps.imminentWindowMs（单测/特殊渠道的显式覆盖，最高优先）
+     *   > 本渠道设置的 imminentDays（resolveCreditWindow 已算好并钳制）
+     *   > 环境变量 / 内置默认（resolveImminentWindowMs 的回落层）
+     * ```
+     *
+     * ## 缺陷本体（用户 2026-11-20 报障「设了窗口但选号没用上临期」）
+     *
+     * 原实现是：
+     * ```ts
+     * return resolveImminentWindowMs(windowMs, this.deps.imminentWindowMs)
+     * ```
+     * —— **只认 `deps` 覆盖**，而 `resolveImminentWindowMs` 在第二参为
+     * `undefined` 时回落到 `buddyImminentWindowMs()`（**全局环境变量/默认 5 天**）。
+     *
+     * 于是 per-provider 改造时：
+     * - `windowMs()` 取到了本渠道设置 ✅
+     * - `imminentWindowMs()` **完全没读本渠道设置** ❌
+     *
+     * ⇒ 用户设「临期 30 / 短期 60」后，20 天后到期的积分被判成**短期**
+     *   （临期段恒为空 ⇒ `imminentBalance = 0` ⇒ `tier` 永远到不了 0）
+     *   ⇒ 选号**永远不优先烧临期积分**，而面板三档分色却按新窗口显示
+     *   —— 正是本仓红线「一文件两套同义判据」的又一次复发。
+     *
+     * ⚠️ 注意「更宽 vs 更窄」两种方向都会错：
+     * - 设置比默认**宽**（30 > 5）：该算临期的算成短期 ⇒ 不优先烧；
+     * - 设置比默认**窄**（1 < 5）：不该算临期的算成临期 ⇒ 提前烧掉长期积分。
+     */
+    imminentWindowMs(windowMs) {
+        // ① 显式覆盖优先（单测 / 特殊渠道）—— 注入即完全绕开下面两层
+        if (this.deps.imminentWindowMs !== undefined) {
+            return resolveImminentWindowMs(windowMs, this.deps.imminentWindowMs);
+        }
+        /**
+         * ② 本渠道设置（已由 `resolveCreditWindow` 钳制到 `<= windowDays`）。
+         * ⚠️ 用**同一次** `resolvedWindow()` 的结果，但 `windowMs()` 可能已被
+         *    `deps.windowMs` 覆盖 ⇒ 这里的 `imminentDays` 必须再按**实际生效的**
+         *    `windowMs` 钳一次，否则 `deps.windowMs` 比设置窄时会出现「临期 > 短期」。
+         *    `resolveImminentWindowMs` 正是那个钳制入口，故直接复用它。
+         */
+        const { imminentDays } = this.resolvedWindow();
+        return resolveImminentWindowMs(windowMs, imminentDays * DAY_MS);
     }
     /**
      * 查一个账号的余额分类（**缓存原料、每次现算**）。
@@ -96,6 +174,59 @@ export class BuddyBalanceSelector {
      * `BUDDY_BALANCE_ERROR_CACHE_TTL_MS`）：把一次抖动缓存满 60 秒，会让
      * 「查不到」伪装成「额度用尽」整整一分钟。
      */
+    /**
+     * ★★★ **从缓存读某账号当前的档位**（2026-11-24，上游审计 P1-3 的修复）。
+     *
+     * ## 为什么要它
+     *
+     * `credential-resolver.ts` 的 `sameTierAsMainStart()` 需要「主代理起点在哪个档」
+     * 才能把子代理的错开限制在**同一档位内**（用户要求「档次优先不变」）。
+     *
+     * ⚠️ **上游审计实测：全仓零实现** ⇒ 那个函数恒走 `typeof !== 'function'` 的
+     * 降级分支 ⇒ 退化为「全量账号」⇒ 子代理可能**先烧永久积分**（违背档次优先）。
+     *
+     * ## ⚠️ 只读缓存，绝不发起网络请求
+     *
+     * 选号路径**不能**因为查档位而多打一次上游（那会把每一发请求的延迟翻倍）。
+     * 缓存没有 / 已过期 ⇒ 返回 `undefined`，由调用方降级（它已支持）。
+     *
+     * ⚠️ 「过期」的判据与 `balanceOf` 的**长 TTL** 一致（成功 60s / 失败 5s）：
+     * 缓存里的原料本身是好的，只是可能旧了 —— 但「档位」这种粗粒度判断
+     * 60 秒内变化极小，且 `splitBuddyCreditsByExpiry` 会用**当前时刻**重算，
+     * 所以旧原料也能给出正确的「相对档位」。
+     *
+     * @returns 0=临期 / 1=短期 / 2=永久 / 3=不可用；无缓存或读失败 ⇒ `undefined`
+     */
+    cachedTierOf(account, allowPermanent) {
+        try {
+            const cached = this.cache.get(account.id);
+            if (cached === undefined)
+                return undefined;
+            const now = this.deps.now?.() ?? Date.now();
+            /**
+             * ⚠️ 用 `classify()` 而不是自己重算：那是**同一条**分档实现，
+             * 两处各写一份必然漂移（本仓红线）。
+             */
+            const entry = this.classify(account.id, cached.source, now);
+            /**
+             * ★ **积分下限也要传**（2026-11-27）。
+             *
+             * ⚠️ 这条腿**必须与 `classify` 内的那次同源**：`cachedTierOf` 是
+             * 「缓存命中时的快速档位」，它与 `balanceOf` 给出的 `entry.tier`
+             * **必须一致** —— 否则子代理档位过滤与主代理选号会分叉
+             *（正是历史上「界面说临期、实际烧永久」的形态）。
+             */
+            const resolved = this.resolvedWindow();
+            return buddyBalanceTier(entry, {
+                allowPermanent,
+                imminentFloor: resolved.imminentFloor,
+                expiringFloor: resolved.expiringFloor,
+            });
+        }
+        catch {
+            return undefined;
+        }
+    }
     async balanceOf(account) {
         const now = this.deps.now?.() ?? Date.now();
         const cached = this.cache.get(account.id);
@@ -135,19 +266,45 @@ export class BuddyBalanceSelector {
         if (source.ok !== true)
             return failedEntry(id, source.error);
         const windowMs = this.windowMs();
-        const split = splitBuddyCreditsByExpiry(source.balance, now, windowMs);
+        const imminentMs = this.imminentWindowMs(windowMs);
+        /**
+         * ⚠️ **必须在 `splitBuddyCreditsByExpiry` 之后、`buddyBalanceTier` 之前**取：
+         * 两个 floor 与窗口天数**同一次解析**（`resolvedWindow()` 内部会读两次 env，
+         * 分开取会让「毫秒版」与「天数版」可能落在不同的一次解析上）。
+         */
+        const resolved = this.resolvedWindow();
+        const split = splitBuddyCreditsByExpiry(source.balance, now, windowMs, imminentMs);
         if (split === undefined)
             return failedEntry(id, '余额响应无法解析出积分池');
         const entry = {
             id,
             ok: true,
             expiringBalance: split.expiring,
+            /**
+             * ⚠️ 子量缺席（= 没有临期额度）时写 `0` 而不是留 `undefined`：
+             * `buddyBalanceTier` 用 `positiveOrZero` 判，两者等价；但写 0 让
+             * `entry` 的形状稳定（下游日志/用例读它时不必再 `?? 0`）。
+             */
+            imminentBalance: split.imminent ?? 0,
             permanentBalance: split.permanent,
             split,
             // ⚠️ 透传「降级」：总额可信、明细不可达 ⇒ 下游不得据此断言 exhausted。
             ...(source.balance.degraded === true ? { degraded: true } : {}),
         };
-        entry.tier = buddyBalanceTier(entry, { now, windowMs });
+        entry.tier = buddyBalanceTier(entry, {
+            now,
+            windowMs,
+            /**
+             * ★★★ **积分下限**（2026-11-27 用户需求）。
+             *
+             * ⚠️ **与窗口天数同源**（都来自 `resolvedWindow()`，每次现读）：
+             * 用户在弹窗里改阈值后必须**立刻**改变分档，不得缓存。
+             * ⚠️ 未注入 `readCreditWindow`（单测替身 / 旧装配层）时 `resolvedWindow()`
+             * 回落默认 ⇒ 两个 floor 都是 `0`（关闭）⇒ 行为与改动前**逐字节一致**。
+             */
+            imminentFloor: resolved.imminentFloor,
+            expiringFloor: resolved.expiringFloor,
+        });
         return entry;
     }
     /** 发一次请求取原料（不做任何分类）。 */
@@ -219,6 +376,12 @@ export class BuddyBalanceSelector {
      * 排序规则见 `rankBuddyAccountsByBalance`：
      * 有快到期积分 → 只剩永久 → 无余额/查不到。**档内保持传入顺序**（= 手动顺序）。
      *
+     * ⚠️ **`options.strictManualOrder === true` 时改用
+     * `rankBuddyAccountsByManualOrder`**（见 `JetHubState.strictManualOrder`）：
+     * 先后完全按用户的拖拽序，档位退化为「可用 / 不可用」判据。此时
+     * `expiring` 与 `permanent` 两种账号**同权**，不再「临期优先」—— 但
+     * `none`（查不到 / 锁定态下只剩永久）照旧沉底，故「锁定永久积分」语义不变。
+     *
      * ⚠️ **锁定永久积分时（`allowPermanent: false`）**：只剩永久积分的账号落入
      * `none` 档（不可用）。若**全部候选都不可用**，返回 `ok: false` 并带上原因 ——
      * 调用方据此报明确错误，而不是硬着头皮消耗永久积分。
@@ -235,18 +398,119 @@ export class BuddyBalanceSelector {
             //    断言「积分是 0」）。见 `no-candidates` 的说明。
             return { ok: false, reason: { kind: 'no-candidates' } };
         }
+        /**
+         * ★★★ **在入口把两个积分阈值合进 `options`**（2026-11-27 上游审计 D3，**阻断级**）。
+         *
+         * ## 缺陷（审计原话）
+         *
+         * > 「`select()` 的 `options` 来自 `credential-resolver.ts:1210`，里面**不传 floor**
+         * >  ⇒ 结果是**同一次调用里两套判据**：
+         * >  `classify` 判成 `expiring`（**认了阈值**），而 `select()` 排序仍当**临期**，
+         * >  选中**同一个号**（**不认阈值**）⇒ **降档从不发生**。」
+         *
+         * ## 为什么必须在这里合（而不是让各消费点自己补）
+         *
+         * `options` 由**调用方**（`credential-resolver` / 测试 / 未来的新调用方）传入，
+         * 它**拿不到** `readCreditWindow` —— 那是本 selector 的私有依赖。
+         * 若让每个用到 `options` 的地方各补一次，就是「一份语义多处实现」，
+         * 漏掉任何一处都表现为「阈值看得见、不降档」（正是本次缺陷的形态）。
+         *
+         * ⇒ **单一来源**：在这里合一次，下面所有排序 / 判据都用这份 `opts`。
+         *
+         * ⚠️ **调用方显式传了 floor 时以调用方为准**（`??` 而非强制覆盖）：
+         * 测试要能构造「只在这个 selector 上生效」的场景。
+         */
+        const resolvedFloors = this.resolvedWindow();
+        const opts = {
+            ...options,
+            imminentFloor: options.imminentFloor ?? resolvedFloors.imminentFloor,
+            expiringFloor: options.expiringFloor ?? resolvedFloors.expiringFloor,
+        };
         // 并发查余额：账号数通常个位数，并发比串行快得多。
         const balances = await Promise.all(candidates.map((c) => this.balanceOf(c)));
         const byId = new Map(candidates.map((c, i) => [c.id, { account: c, balance: balances[i] }]));
-        const ranked = rankBuddyAccountsByBalance(balances, options);
+        const rankedByStrategy = opts.strictManualOrder === true
+            // 严格手动顺序：档位只当「可用 / 不可用」判据，先后完全按用户的拖拽序。
+            ? rankBuddyAccountsByManualOrder(balances, opts)
+            : rankBuddyAccountsByBalance(balances, opts);
+        /**
+         * 「轮换起点」：**唯一旋转点**，必须在两种策略各自排完序之后。
+         *
+         * ⚠️ 不能放进那两个排序函数里 —— 会变成「同一语义两份实现」，
+         *    且默认模式与严格模式各一份，必然漂移。
+         * ⚠️ 必须在排序**之后** —— 放在前面会被排序覆盖掉。
+         * ⚠️ `rotationStartId` 为 `undefined` 时 `rotateFromPreferred` 原样返回
+         *    ⇒ 与改动前**逐字节相同**（本功能的唯一回归面）。
+         */
+        const ranked = rotateFromPreferred(rankedByStrategy, opts);
         const first = ranked[0];
         if (first === undefined) {
             return { ok: false, reason: noAccountReason(balances) };
         }
         // ⚠️ 排序只保证「可用的在前」，**不保证第一个可用** —— 未锁定时 none 档
         // 也参与排序（作为兜底），故只在锁定情况下才把「全部不可用」判成无可用账号。
-        if (options.allowPermanent === false && !buddyTierUsable(buddyBalanceTier(first, options))) {
-            return { ok: false, reason: noAccountReason(balances) };
+        /**
+         * ⚠️⚠️ **这条判据必须带上两个 floor** —— 现在由入口的 `opts` 保证
+         *（2026-11-27：`select()` 开头已把 `resolvedWindow()` 的两个阈值合进 `opts`）。
+         *
+         * ## 不带会怎样（真实分叉，上游审计 D3）
+         *
+         * 用户设「临期 < 20 ⇒ 降级」。某号剩临期 5 / 短期 0 / 永久 800：
+         *
+         * | 位置 | 判据 | 结果 |
+         * |---|---|---|
+         * | `classify` 里的 `entry.tier` | `5 > 20` 假 ⇒ 短期 `0 > 0` 假 ⇒ **permanent** |
+         * | 这一行若不带 floor | `5 > 0` 真 ⇒ **imminent**（可用）⇒ **锁定态被绕过** |
+         *
+         * ⇒ 传 `opts`（已含 floor）即与 `classify` **同源**。
+         * ⚠️ 不要再在这里单独 `resolvedWindow()` 一次 —— 那是「同一次调用里两套判据」的起点。
+         */
+        if (opts.allowPermanent === false && !buddyTierUsable(buddyBalanceTier(first, opts))) {
+            // ⚠️⚠️ **降级只能放行「查不到」的账号，不能放行「明确只剩永久积分」的账号**
+            //（2026-11-05 三审回归面 P1-1，`631f1c8` 引入的回归）。
+            //
+            // `noAccountReason` 是**池级**判据：只要有**任何一个**账号查不到就返回
+            // `unknown`（`kind: 'unknown'`）。而降级分支（见 `select` 下方的
+            // `degradeOnUnknown`）会把 `allowPermanent` **全局**置真后重排 ——
+            // 置真后 `buddyBalanceTier` 对「`expiring = 0` 且 `permanent > 0`」的账号
+            // 返回 `permanent`（可用）⇒ 该账号被选中 ⇒ **用户明明关掉了「消耗永久
+            // 积分」却被烧永久积分**。
+            //
+            // 叠加形态实测（真实 `lib/` 链路，`probe-degrade-mixed.mjs`）：
+            // ```
+            // 候选 = [a1 查不到, a2 只剩永久 800]
+            //   degrade=false ⇒ locked（reason: unknown）        ← 正确
+            //   degrade=true  ⇒ account a2 (tier=permanent) 🚨   ← 烧永久积分
+            // ```
+            //
+            // ⚠️ `expiring > 0` 的账号在锁定态**本就可承载**（`buddyBalanceTier` 先
+            // 判 `expiring`），永远进不了这条降级分支 ⇒ 降级的真实风险是
+            // 「**永久**积分」，不是「临期积分」（本文件与 `src/index.ts` 原先三处
+            // 注释写反了，已一并订正）。
+            //
+            // ⇒ 只要存在「余额查得到、且只剩永久积分」的账号，就必须报 `exhausted`
+            //   （`exhausted` 不会触发 `pickBuddyAccount` 的降级分支），而不是
+            //   `unknown`。用 `buddyBalanceTier` 判而不是硬编码字段名，避免与
+            //   `positiveOrZero` 的归一化漂移。
+            /**
+             * ⚠️⚠️ **这里刻意【不】传两个 floor**（2026-11-27）。
+             *
+             * 判据问的是「**余额形态**是否只剩永久积分」—— 那是**客观事实**，
+             * 与用户设的「积分阈值」无关。加了 floor 会变成
+             * 「临期不足阈值 ⇒ 也算只剩永久」⇒ 把「有临期但量少」的号误判成
+             * `exhausted`，而那正是用户**想提前切走**的场景（不是「用尽了」）。
+             *
+             * | 号 | 带 floor（错）| 不带（对）|
+             * |---|---|---|
+             * | 临期 5 / 短期 0 / 永久 800 | `permanent` ⇒ `exhausted` 🚨 | `imminent` ⇒ 不算 exhausted ✅ |
+             *
+             * ⇒ 只在那条**可用性**判据（`:728` 的 `lockTierOptions`）里带 floor，
+             *   **余额形态判据一律不带**。两者语义不同，别为「一致性」统一。
+             */
+            const definitive = balances.some((entry) => entry.ok
+                && entry.degraded !== true
+                && buddyBalanceTier(entry, { allowPermanent: true }) === BUDDY_BALANCE_TIER.permanent);
+            return { ok: false, reason: definitive ? { kind: 'exhausted' } : noAccountReason(balances) };
         }
         const picked = byId.get(first.id);
         if (picked === undefined)
@@ -262,8 +526,11 @@ export class BuddyBalanceSelector {
  */
 function noAccountReason(balances) {
     const errors = balances.filter(b => !b.ok).map(b => b.error ?? '未知原因');
+    // ⚠️ `degraded` 标记**先算**：只要池里有一个「降级读数」，本档就**不是**「纯查不到」
+    // （2026-11-05 对抗审计 P2-1）⇒ 调用方不得据此放宽永久积分锁定。
+    const hasDegraded = balances.some((b) => b.ok && b.degraded === true);
     if (errors.length > 0)
-        return { kind: 'unknown', errors };
+        return { kind: 'unknown', errors, ...(hasDegraded ? { degraded: true } : {}) };
     /**
      * ⚠️⚠️ **「明细不可达」也不能断言 `exhausted`**（2026-10-21 二轮审计 P1）。
      *
@@ -286,6 +553,7 @@ function noAccountReason(balances) {
     if (degraded.length > 0) {
         return {
             kind: 'unknown',
+            degraded: true,
             errors: [`${degraded.length} 个账号的**逐包明细**不可用（总额已读到，但没有到期时刻）`],
         };
     }
@@ -320,7 +588,7 @@ function failedEntry(id, error) {
  */
 export async function pickBuddyAccount(selector, candidates, options) {
     const tried = new Set();
-    const allowPermanent = options.allowPermanent !== false;
+    let allowPermanent = options.allowPermanent !== false;
     /**
      * ⚠️ **候选为空必须当场定因**（真实报障 2026-10-13，CodeBuddy）：
      * 下面的循环上界是候选数，空候选时**一次都不执行**，`reason` 会保持
@@ -331,8 +599,88 @@ export async function pickBuddyAccount(selector, candidates, options) {
     let reason = candidates.length === 0 ? { kind: 'no-candidates' } : undefined;
     // 循环上界取候选数：每次迭代至少排除一个账号，故必然终止。
     for (let remaining = candidates; remaining.length > 0;) {
-        const picked = await selector.select(remaining, { ...options.tierOptions, allowPermanent });
+        const picked = await selector.select(remaining, {
+            ...options.tierOptions,
+            allowPermanent,
+            // ⚠️ 每次迭代都带上：降级分支会把 `allowPermanent` 翻真，而本项与它无关，
+            //    不能因为走了降级就把「严格手动顺序」丢掉（那会让用户开了开关却偶发失效）。
+            ...(options.strictManualOrder === true ? { strictManualOrder: true } : {}),
+            // 「轮换起点」：同样每次迭代都带上（与 strictManualOrder 同因）——
+            // 降级会改变 `allowPermanent`、从而改变「哪些号可用」，起点必须跟着重算。
+            ...(options.rotationStartId === undefined ? {} : { rotationStartId: options.rotationStartId }),
+            // 「起点定位基准」同理：每次迭代都带上（降级会改变 `allowPermanent`，
+            // 从而改变「哪些号可用」，起点落点必须跟着重算）。
+            ...(options.enabledAccountIds === undefined ? {} : { enabledAccountIds: options.enabledAccountIds }),
+            /**
+             * ★★★ **起点档位快照**（2026-11-23 补，真实缺陷修复）。
+             *
+             * ⚠️⚠️ 没有这一行，「起点烧完临期后自动换人」（S6）**从未生效**：
+             * `rotateFromPreferred` 里 `tierAtSelection` 恒 `undefined`
+             * ⇒ `tierStillHeld` 恒 `false` ⇒ 永远走「交出首位」分支
+             * ⇒ 起点**不享受跨档优先**，退化成「同档内的循环原点」。
+             *
+             * ⚠️ 与 `rotationStartId` **成对**：只传 id 不传档位等于没配 S6。
+             * （`credential-resolver.ts` 那段注释逐字写过这个失效形态，
+             *  但本层当时没接线，所以那句话在本层没人兑现。）
+             *
+             * ⚠️ 同样**每次迭代都带上**（与上面两项同因）。
+             */
+            ...(options.rotationStartTier === undefined ? {} : { rotationStartTier: options.rotationStartTier }),
+            /**
+             * ⚠️ **必须与 `rotationStartTier` 成对**：子代理传 `pinnedFirst` 是因为
+             * 它**不传**档位快照（那快照属于主代理的起点）—— 只用 `pinnedFirst`
+             * 才能让「不传快照 ⇒ tierStillHeld=false ⇒ 交出首位」那个坑不生效。
+             */
+            ...(options.pinnedFirst === true ? { pinnedFirst: true } : {}),
+        });
         if (!picked.ok) {
+            /**
+             * ⚠️⚠️ **「余额查不到」≠「没有可用积分」，锁定时必须降级放行**（2026-11-04 真机报障）。
+             *
+             * 症状（用户原话「模型都选不了了」）：面板上「永久积分」锁定开着，而余额接口
+             * 被上游网关拒（真机 HTTP 403/405）⇒ 每个账号都 `ok:false` ⇒ `noAccountReason`
+             * 给出 `unknown` ⇒ 调用方 `plan.lockedError(reason)` 抛错 ⇒ **整个 provider
+             * 的模型列表被清空**，模型选择器里只剩一大段错误文案，用户一个模型都选不了。
+             *
+             * 语义上 `unknown` 只说明「**我们不知道**这个号有没有积分」，它既不等于
+             * 「积分用尽」（`exhausted`），也不等于「全是永久积分」（`locked` 的本意）。
+             * 把它当成硬拒绝，等于让一次网关抖动把整条渠道打掉 —— 代价远大于收益：
+             * 降级只是「可能消耗**永久**积分」，而不降级是「完全用不了」。
+             *
+             * ⚠️⚠️ **风险是「永久」不是「临期」**（2026-11-05 三审回归面 P2-1，本文件与
+             * `src/index.ts` 原先三处都写反了）：`expiring > 0` 的账号在 `allowPermanent
+             * = false` 时 `buddyBalanceTier` **先判 `expiring`** ⇒ 本来就可用 ⇒ 永远不会
+             * 进这条降级分支。能进本分支的只可能是 `expiring = 0` 的账号，即
+             * 「只剩永久积分」或「余额完全为 0」—— 正是用户锁定时要防的那件事。
+             *
+             * ⇒ 锁定态遇到 `unknown` 时**放宽一次**（`allowPermanent = true`）重跑同一个
+             * 候选集：只要余额是查得到的，档位判定照旧生效，锁定语义不变；只有在
+             * 「查不到」这一格才退化成「允许消耗永久积分」。
+             *
+             * ⚠️⚠️ **但「明确只剩永久积分」的账号绝不能被这样放行**：`noAccountReason`
+             * 是池级判据（任一账号查不到即 `unknown`），若池里同时有「查不到」与
+             * 「明确只剩永久」，全局置 `allowPermanent` 会把后者放行 ⇒ 烧永久积分。
+             * 故 `select` 在进入本分支前已先判 `definitive`（存在明确只剩永久的账号
+             * ⇒ 报 `exhausted`）。
+             *
+             * ⚠️⚠️ **「降级读数」也不能被这样放行**（2026-11-05 对抗审计 P2-1）：
+             * `noAccountReason` 把「纯查不到」与「总额读到、明细丢了（`degraded`）」都归
+             * `unknown`，而 `definitive` 守卫刻意 `&& entry.degraded !== true` 把降级账号
+             * **排除在** `definitive` **之外** ⇒ 降级读数恰好落进本分支 ⇒ 放宽后按
+             * 「永久积分」烧。而明细丢失时「有临期积分」本就可能被误判成「只剩永久积分」
+             * ⇒ 这正是 `noAccountReason` 那段注释要防的事。
+             * ⇒ 本分支必须再加一条腿：`reason.degraded !== true`。
+             *
+             * ⚠️ 不会死循环：`allowPermanent` 置真后 `!allowPermanent` 恒假，本分支只进一次。
+             * ⚠️ 放开后若仍失败，`kind` 由 `allowPermanent` 决定 ⇒ 变 `exhausted`
+             *    （走池兜底），不再是「锁定拒绝」—— 与「真的没有可用账号」如实对应。
+             */
+            if (!allowPermanent && picked.reason.kind === 'unknown'
+                && picked.reason.degraded !== true
+                && options.degradeOnUnknown === true) {
+                allowPermanent = true;
+                continue;
+            }
             reason = picked.reason;
             break;
         }

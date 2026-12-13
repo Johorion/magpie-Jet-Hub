@@ -12,6 +12,7 @@ import type { CredentialRef } from '@deepseek-ai/dsh-credentials';
 import { LlmAdapter } from '@deepseek-ai/dsh-llm';
 import { AccountPool } from './account-pool.js';
 import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm';
+import type { PromotionCandidateRow } from './promotion-tooltip.js';
 import type { BuddyCredential, BuddyRemoteModel } from './buddy.js';
 import { type BuddyProduct } from './product.js';
 import { type ImageRequestTarget } from './image-budget.js';
@@ -38,7 +39,7 @@ export interface BuddyAdapterOptions {
     /** 前缀缓存会话标识（prompt_cache_key）；未提供时随机生成一个。 */
     sessionId?: string;
     /** 从凭据存储解析凭据。 */
-    resolveCredential: (modelId?: string) => Promise<BuddyCredential | undefined>;
+    resolveCredential: (modelId?: string, sessionId?: string) => Promise<BuddyCredential | undefined>;
     /** 静默续期凭据。 */
     refresh: () => Promise<void>;
     /** 动态拉取远端模型列表（含上下文窗口与能力，若远端下发）；失败时调用方回退到静态列表。 */
@@ -88,6 +89,10 @@ export interface BuddyAdapterOptions {
         mediaType: string;
     } | undefined>;
     fetchImpl?: typeof fetch;
+    /** 按账号解析隔离代理/直连 fetcher（优先级：fetchImpl > fetchFor(accountId) > global fetch）。 */
+    fetchFor?: (accountId: string) => typeof fetch;
+    /** 无 accountPool 场景（如账号重测探针）显式指定的账号 ID。 */
+    accountIdOverride?: string;
     /** 多账号池（用于限流时切换账号） */
     accountPool?: AccountPool;
     /**
@@ -122,6 +127,10 @@ export interface BuddyAdapterOptions {
      */
     onCatalogLoaded?: () => void;
 }
+export declare function serializeMessages(messages: readonly {
+    role: string;
+    content: unknown;
+}[], imageUrls: ReadonlyMap<string, string> | undefined, provider: string): Array<Record<string, unknown>>;
 /**
  * 纯函数：由「现在」算出策略拦截冷却的到期时刻。
  *
@@ -129,6 +138,89 @@ export interface BuddyAdapterOptions {
  * 分开，避免为了验证一个数字而去 mock 整个账号池。
  */
 export declare function policyBlockResetAtMs(nowMs: number): number;
+/**
+ * 把被安全策略拦截的账号在**该模型**上冷却一段时间。
+ *
+ * ## 为什么必须标记（真实缺陷，2026-09-28）
+ *
+ * !15 / !16 之后「有可用账号就一定能用上」已经成立，但**每轮都要重撞坏账号**：
+ * 候选顺序是用户在 Jet Hub 拖拽定的（`getAvailableAccount` 不再按重置时间重排），
+ * 被拦账号若排在前面，每次请求都要先把那几个坏账号各发一遍才轮到可用账号 ——
+ * 白烧额度、白等往返，且每轮都一样。实测那个池是「前 4 个被 11140 拦、后 3 个可用」，
+ * 于是每次请求固定多发 4 次失败。
+ *
+ * ## 为什么复用 `modelRateLimits`
+ *
+ * 它是账号池里**唯一**的「账号 × 模型暂时不可用」载体（`ProviderAccountEntry`
+ * 只有 `模型id → 重置时间戳` 这一个映射，没有 reason / 级别字段），复用它的收益：
+ * ① `getAvailableAccount` 的过滤天然生效（`account-pool.ts`）；
+ * ② UI 已有徽章与「重测 / 重置」两条人工解禁路径（`account-probe.ts`）。
+ * 代价是徽章文案显示为「限额重置」而非「安全策略拦截」—— 已知取舍，见常量注释。
+ *
+ * **只标该模型**，与 qoder 额度那条（`qoder-adapter.ts` 的 `switchAccountOnQuota`）
+ * 同口径：实测只证明「同一模型下按账号生效」，没有跨模型证据，标全部模型会误伤
+ * 本可用的组合。
+ *
+ * ⚠️ 标记失败**只记日志、不上抛**（与 `src/expiry-sync.ts` 的回写惯例一致）：
+ * 本次请求的准确错误才是主线，写不进索引不该把它顶替成未知故障。
+ */
+/**
+ * **账号级封禁**的判据（Gitee issue IKS2MV）。
+ *
+ * ## ⚠️⚠️ 为什么不能复用 `isContentRejection`（2026-11-01 对抗审计实测打穿）
+ *
+ * `isContentRejection` 是「**换号 + 30 分钟冷却**」的判据，它有**三条腿**
+ * （`"code":11140` / `/request illegal/i` / `/安全审核|safety review/i`）。
+ * 那三条腿对「只是换一个号重试」是无害的 —— 冷却会自己过期。
+ * 但把它们接到**永不自动过期、且按账号排除选号**的封禁标记上，后果完全不同：
+ *
+ * | 真实报文 | 账号级封禁 | 旧判据 | 本判据 |
+ * |---|---|---|---|
+ * | `{"code":11140,"msg":"request illegal"}` | 是 | 是 | **是** |
+ * | `{"code":11128,"msg":"内容未通过安全审核"}` | 否（内容级） | 否（已登记） | 否 |
+ * | `{"code":11115,"msg":"…safety review"}` | 否 | **误判** | 否 |
+ * | `<html>…conversation id missing · 内容未通过安全审核</html>` | 否 | **误判** | 否 |
+ * | `{"code":10085,"msg":"request illegal"}`（计费面） | 否 | **误判** | 否 |
+ *
+ * 实测（对抗审计 B 的 `zzatk3.spec.ts`）：后三族会让 `policyMark=1` ⇒
+ * **一次内容级拦截就把好账号永久踢出可用池**，面板还写「需重新登录」。
+ * 这正是「守卫有牙 ≠ 取值域正确」：既有 `★ 反向护栏` 用例只锁了
+ * 「11128 不要被当成 11140」，对别的码 / HTML 裸子串 / 文案漂移全部无感。
+ *
+ * ## 判据
+ *
+ * ① 业务码 `11140`（issue 的实际报文；`(?!\d)` 防止 `111401` 这类前缀误匹配）；
+ * ② 或上游那句账号级文案（`账号存在异常行为` / `已被限制使用` / `account restricted`）——
+ *    给「码不在但语义明确」的部署留一条腿。**内容级措辞不在其中**
+ *    （`安全审核` / `safety review` / `unapproved channel` 都不匹配）。
+ */
+export declare function isAccountLevelPolicyBlock(body: string): boolean;
+/**
+ * ★★★ **还原网关 JSON 的 HTML 转义**（GitHub issue #212）。
+ *
+ * 腾讯网关是 Go 服务，`json.Marshal` 默认把 `<` `>` `&` 转义成 `\u003c` `\u003e` `\u0026`。
+ * 原始响应体里那条报文实际长这样（注意是**转义序列**，不是字面 `>`）：
+ *
+ *     {"code":11115,"msg":"prompt is too long: 100001 tokens \u003e 100000 maximum"}
+ *
+ * 而 `GATEWAY_PROMPT_TOO_LONG` 要求**字面 `>`** ⇒ 不命中 ⇒ 归成 `INVALID_REQUEST`。
+ * 后果不对称（见 `httpErrorCode` 的注释）：会话每轮报废，用户只能换 provider。
+ *
+ * ⚠️ 用户看到的提示却像是溢出 —— `errorDetail()` 走 `JSON.parse`，`\u003e` 会被解回 `>`。
+ * 「提示像溢出、系统当非法请求」是最容易把排查带偏的一格。
+ */
+export declare function unescapeGatewayJson(body: string): string;
+/**
+ * 腾讯网关**单次请求的图片视觉 token 预算**（不是上下文窗口）。
+ *
+ * 依据：同一会话纯文本 prompt 到 345,687 token 仍被接受，而 `src/product.ts` 给该模型声明
+ * 1,000,000 窗口 ⇒ `100000` 只能是**图片侧预算**；`100001` 是 `limit + 1` 的常量哨兵。
+ *
+ * ⚠️ **不要从 `@deepseek-ai/dsh-llm` import `IMAGE_OFFLOAD_REQUIRED_CODE`**：
+ * 本仓 peer 允许 `^0.1.2`，那些版本没有该导出，而 **ESM 命名导入缺失是加载期 SyntaxError**
+ * （整个 jet hub 挂掉）。跨版本协议常量**写死**更安全。
+ */
+export declare const IMAGE_REQUEST_BUDGET_TOKENS = 100000;
 /** buddy (腾讯 CodeBuddy 系) 模型适配器。使用 Bearer access_token 鉴权。 */
 export declare class BuddyAdapter extends LlmAdapter {
     private readonly options;
@@ -228,6 +320,9 @@ export declare class BuddyAdapter extends LlmAdapter {
      * @param credential - `resolveCredentialFor` 的返回值（本方法自己收窄）。
      * @param signal - 取消信号（调用方传多 query 的 batch signal）。
      */
+    /** 按账号取 fetch：显式单测 `fetchImpl` 优先 > `fetchFor(accountId)` > 渠道隔离直连 `channelFetch`。 */
+    private fetcherForAccount;
+    /** @deprecated 请优先通过 `fetcherForAccount` 使用；保留字段兼容单测内部访问。 */
     searchOnce(query: string, credential: unknown, signal: AbortSignal): Promise<NativeSource[]>;
     /**
      * 该模型此刻是否**免费**（消耗 0 积分）。
@@ -264,6 +359,16 @@ export declare class BuddyAdapter extends LlmAdapter {
      * @returns true 仅当能确认该模型消耗 0 积分。
      */
     isFreeModel(modelId: string | undefined): Promise<boolean>;
+    /**
+     * 下一个会**改变徽标**的时刻（epoch 毫秒）；没有排定边界时 undefined。
+     *
+     * 供接线层的「徽标保鲜」定时器排程（见 src/promotion-edge-broadcast.ts）。
+     *
+     * ⚠️ **同步**且**不打网络**：只读已落地的远端目录。编译期兜底表**没有**活动
+     * 字段（活动是运行时事实），因此离线路径返回 undefined —— 那意味着「没有
+     * 已知的窗口边界」，而不是「一切都好」。
+     */
+    nextPromotionEdgeAt(nowMs?: number): number | undefined;
     /**
      * 描述本适配器拥有的 provider 路由。
      *
@@ -475,6 +580,20 @@ export declare class BuddyAdapter extends LlmAdapter {
         name: string;
     }[];
     /**
+     * ★ 本家目录里的**未决**活动候选（方案 A：选择器悬停的数据来源）。
+     *
+     * ⚠️ 读的是 `remoteModels`，**不是** `listAllModels()` 那份骨架目录：骨架条目
+     * 只带**挑定的徽标**（`badge`），候选表在装配后就丢了；而悬停要的是「按此刻
+     * 重算」的原料。同一份 `promos` 也是 `nextBuddyPromotionEdgeMs` 的输入 ——
+     * 两条腿读同一个数组，不另开取数点。
+     *
+     * ⚠️ 兜底表没有 promos（编译期快照，红线「静态表必然腐坏」）⇒ 离线路径返回**空**,
+     * 与「上游没有活动」同形；客户端因此回落到宿主自己的徽标数据面。
+     *
+     * ⚠️ **同步、零网络**：`remoteModels` 是已落缓存的那份。
+     */
+    promotionCandidates(): readonly PromotionCandidateRow[];
+    /**
      * 把本家条目转成共享骨架的中间结构。
      *
      * ⚠️ **`all` 是「用于同名消歧的集合」，必须传未过滤的全量集合** ——
@@ -575,5 +694,6 @@ export declare function registerBuddyLlm(ctx: Context, options: BuddyAdapterOpti
  * @param product - 产品配置（决定 `{endpoint}/agenttool/v1/search` 的前缀与错误文案里的 id）。
  * @throws {WebNativeError} 无可用账号 / 上游非 2xx / 响应无法解析 / 超时。
  */
-export declare function performBuddySearch(query: string, credential: unknown, signal: AbortSignal, product: BuddyProduct): Promise<NativeSource[]>;
+export declare function performBuddySearch(query: string, credential: unknown, signal: AbortSignal, product: BuddyProduct, fetcher?: typeof fetch): Promise<NativeSource[]>;
+export declare function sanitizeToolSchema<T>(node: T, isRoot?: boolean): T;
 //# sourceMappingURL=buddy-adapter.d.ts.map

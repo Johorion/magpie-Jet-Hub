@@ -31,6 +31,8 @@
  * 用户已确认接受这一处破例。
  */
 import type { Dispatcher } from 'undici';
+import { type Socket } from 'node:net';
+import { type PeerCertificate, type TLSSocket } from 'node:tls';
 import type { NormalizedProxy } from './opencode.js';
 /**
  * 走**指定代理**发请求（本 provider 的唯一出口方法）。
@@ -90,9 +92,55 @@ import type { NormalizedProxy } from './opencode.js';
  * 这比抛错更危险（错得没有声音）。故这里**显式拦截**并抛出，让调用方立刻发现。
  * ⚠️ 当前三个调用点都传普通对象或 `{ signal }`，均未触发 —— 这是**防御**而非修 bug。
  */
-export declare function proxyFetch(input: string, init: RequestInit, proxy: NormalizedProxy | undefined): Promise<Response>;
-/** 取（或建）该代理地址的 Dispatcher。 */
-export declare function buildProxyDispatcher(proxy: NormalizedProxy): Dispatcher;
+export declare function proxyFetch(input: string, init: RequestInit, proxy: NormalizedProxy | undefined, isolatedPool?: Dispatcher): Promise<Response>;
+/**
+ * ★★★ **undici 安装不完整**的识别与可操作文案（2026-11-26，GitHub issue #169）。
+ *
+ * ## 报障（用户截图）
+ *
+ * 「设置代理 → 测试连接」直接报：
+ *
+ * ```
+ * 测试失败：Cannot find module './llhttp/llhttp-wasm.js'
+ * Require stack:
+ * - …\node_modules\.pnpm\undici@8.11.2\node_modules\undici\lib\dispatcher.js
+ * (MODULE_NOT_FOUND)
+ * ```
+ *
+ * ## 根因
+ *
+ * `undici@8.x` 的 `Dispatcher`（`ProxyAgent` / `Agent` / `Pool` 的底座）在**模块加载期**
+ * 就 `require('./llhttp/llhttp-wasm.js')`（8.x 把 C++ 的 llhttp 换成了 wasm 版）。
+ * 那个文件**随包发布**（`undici` 的 `package.json` 没有 `files` 白名单），
+ * 所以缺它只有一个原因：**装坏了**（pnpm 存储/硬链接不完整、安装被中断、
+ * 或手工拷 `node_modules` 时漏了二进制式资源）。
+ *
+ * ⇒ 这**不是**代理地址写错、也不是网络问题 —— 但原来的文案把它当成普通错误原样抛出，
+ *   用户会以为是 Clash 配错了，反复改代理地址也没有用。
+ *
+ * ## 为什么在这里翻译而不是在上层
+ *
+ * `buildProxyDispatcher` 是**全仓所有代理**（gemini / opencode / qoder / minimax …）
+ * 唯一建 Dispatcher 的地方 ⇒ 在这里翻一次，所有渠道的「测试连接」都能得到同一句话。
+ */
+export declare function undiciInstallBroken(error: unknown): boolean;
+export interface IsolatedDispatcherOptions {
+    readonly isolated?: boolean;
+    readonly connectTimeoutMs?: number;
+    readonly tlsHandshakeTimeoutMs?: number;
+    readonly keepAliveTimeoutMs?: number;
+    readonly maxConnections?: number;
+}
+/** 构造独立直连 Agent（不与任何其它渠道/账号共享连接池）。 */
+export declare function buildIsolatedDirectDispatcher(options?: IsolatedDispatcherOptions): Dispatcher;
+/** 构造独立代理 Dispatcher（每次调用返回全新连接池实例，绝不跨渠道/跨账号复用）。 */
+export declare function buildIsolatedProxyDispatcher(proxy: NormalizedProxy, options?: IsolatedDispatcherOptions): Dispatcher;
+/**
+ * 取（或建）Dispatcher：
+ * - 传入 `isolatedOptions` 时：每次新建完全隔离的独立连接池（支持直连 `proxy === undefined` 或代理）；
+ * - 未传 `isolatedOptions` 时：沿用既有按 `proxy.url` 缓存的 LRU 行为（兼容既有 opencode 单测）。
+ */
+export declare function buildProxyDispatcher(proxy: NormalizedProxy | undefined, isolatedOptions?: IsolatedDispatcherOptions): Dispatcher;
 /** 当前缓存的代理实例数（诊断用）。 */
 export declare function proxyCacheSize(): number;
 /** 关闭并清空全部缓存实例（插件 dispose 路径）。 */
@@ -106,6 +154,68 @@ export declare function closeAllProxyDispatchers(): Promise<void>;
  * ⚠️ 凭据用 `decodeURIComponent` 解码：用户在 URL 里写 `%40` 表示 `@`。
  */
 export declare function buildSocks5Handshake(proxy: Pick<NormalizedProxy, 'url'>): Uint8Array;
+/**
+ * SOCKS5 Dispatcher：把自定义 connector 交给 undici 的 `Agent`。
+ *
+ * 隧道 socket 交给 undici 后，它会继续在上面做 TLS 握手与 HTTP/1.x 收发。
+ *
+ * ## ⚠️⚠️ 端口**不能**写成 `Number(opts.port ?? 443)`（真实缺陷，2026-10-08 实测）
+ *
+ * undici 传给 connector 的 `opts.port` 在**默认端口**时是**空字符串 `""`**，
+ * 而不是 `undefined`（实测 undici 8.11.2，`opts` 全部键为
+ * `host,hostname,protocol,port,servername,localAddress`）：
+ *
+ * | 目标 URL | `opts.port` | `Number(opts.port ?? 443)` |
+ * |---|---|---|
+ * | `https://opencode.ai/zen/...`（默认 443） | `""` | **0** ← 坏 |
+ * | `https://example.com:8443/` | `"8443"` | 8443 ✓ |
+ *
+ * `??` 只兜 `null`/`undefined`，**兜不住空字符串**，于是 `Number("") === 0`，
+ * SOCKS5 的 CONNECT 帧把端口写成 `0x0000` ⇒ 上游按端口 0 连接必然失败：
+ *
+ *     中介实测：CONNECT → "opencode.ai:0" → 失败（应答码 0x5）
+ *     显式端口实测：CONNECT → "example.com:8443" → 通过
+ *
+ * 影响面**正好命中生产主路径** —— `OPENCODE.baseUrl` 是
+ * `https://opencode.ai/zen`（默认 443），故「SOCKS5 代理」这个功能
+ * 在修复前是**恒不可用**的（HTTP 代理不受影响，它不走这条 connector）。
+ * 三代 Node（22.19 / 24.21 / 26.10）一致复现，与版本无关。
+ *
+ * ⇒ 判据必须同时覆盖「空串」与「非法值」，回退到按协议推出的默认端口。
+ */
+export interface SocksConnectDeps {
+    tunnel?: (proxy: NormalizedProxy, host: string, port: number, connectTimeoutMs?: number) => Promise<Socket>;
+    wrapTls?: (options: {
+        socket: Socket;
+        servername?: string;
+        checkServerIdentity?: (hostname: string, cert: PeerCertificate) => Error | undefined;
+    }) => TLSSocket;
+    connectTimeoutMs?: number;
+    tlsHandshakeTimeoutMs?: number;
+}
+interface SocksConnectOptions {
+    hostname?: string;
+    host?: string;
+    port?: number | string;
+    protocol?: string;
+    /** undici 可能带上 SNI override（内置 connector 也读它）。 */
+    servername?: string;
+}
+/**
+ * 构造 undici 的 `connect` 钩子：SOCKS5 握手后按目标协议**再做 TLS**。
+ *
+ * ## ⚠️⚠️ 为什么必须自己包 TLS（真实缺陷，Gitee/GitHub issue #19）
+ *
+ * undici 的 `connect` 选项**整体替换**内置 connector —— 内置 connector 在
+ * `protocol === 'https:'` 时会自己 `tls.connect`，而自定义钩子返回的 socket
+ * 会被当作**已就绪**直接写 HTTP。只返回裸 TCP 隧道 ⇒ TLS ClientHello 被当成
+ * HTTP 明文发给上游 ⇒ `https://opencode.ai/...` 经 SOCKS5 必然失败
+ * （HTTP 代理不走这条 connector，所以只有 SOCKS5 用户中招）。
+ *
+ * ⇒ 握手成功后：https/wss 目标用 `tls.connect({ socket, servername })` 包一层，
+ * 等 `secureConnect` 再交给 undici；`servername` 只对域名设置（IP 不发 SNI）。
+ */
+export declare function createSocksConnect(proxy: NormalizedProxy, deps?: SocksConnectDeps): (opts: SocksConnectOptions, callback: (error: Error | null, socket?: Socket) => void) => void;
 /**
  * 从 undici 传来的 `opts` 里解析出**真正的目标端口**。
  *
@@ -121,4 +231,5 @@ export declare function resolveConnectPort(opts: {
     port?: number | string;
     protocol?: string;
 }): number;
+export {};
 //# sourceMappingURL=opencode-proxy.d.ts.map

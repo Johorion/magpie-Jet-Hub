@@ -8,8 +8,20 @@
  *
  * | 产品              | endpoint                    | platform       | genieVersion |
  * |-------------------|-----------------------------|----------------|--------------|
- * | CodeBuddy（中国） | https://copilot.tencent.com | ide            | —            |
- * | WorkBuddy（国际） | https://www.workbuddy.ai    | workbuddy-ai   | 5.5.2        |
+ * | CodeBuddy（中国） | https://copilot.tencent.com | ide            | 4.12.2       |
+ * | WorkBuddy（国际） | https://www.workbuddy.ai    | workbuddy-ai   | 5.9.4        |
+ *
+ * ⚠️⚠️ **`genieVersion` 是本表最关键的一列**：客户端发出去的 `X-IDE-Version` 与
+ * `User-Agent` 里的版本**都取它**（反编译实证见 `CODEBUDDY.clientVersion` 的注释）。
+ * 它来自客户端 `product.json` 的 `genieVersion`，**不是**同文件的 `version`
+ * （后者是 VS Code 基底版本，只在 `genieVersion` 缺失时兜底）。
+ * 实测值来源（2026-10-30）：
+ * - CodeBuddy：`CodeBuddy CN/resources/app/product.json` → `version=1.106.1`、`genieVersion=4.12.2`
+ * - WorkBuddy：`WorkBuddyAI/resources/app.asar.unpacked/cli/product.json` → `genieVersion=5.9.4`
+ *
+ * ⚠️ **本仓仍缺一个客户端会发的头：`X-Product-Version`**（= 客户端的
+ * `productVersion`，与 `platformVersion` 是两个量）。官方拦截器会发它，我们没发。
+ * 当前不发也能 200（实测），故先登记为缺口、不擅自新增未验证的信号。
  *
  * 关于「模型列表为何不能共用」：两者的**路径与响应解析完全相同**
  * （`GET /v3/config` → `data.data.models` / `data.data.agents`），
@@ -37,8 +49,8 @@
  * 虽在国际版池中也可见，但仍沿用国内客户端形态（`WorkBuddy/<ver> WorkBuddy/...`），
  * 与 realm 无关。
  */
-const WORKBUDDY_UA_INTL = 'WorkBuddy/5.5.2 WorkBuddy AI/5.5.2 CLI/5.5.2';
-const WORKBUDDY_UA_CN = 'WorkBuddy/5.5.2 WorkBuddy/5.5.2 CLI/5.5.2';
+const WORKBUDDY_UA_INTL = 'WorkBuddy/5.9.4 WorkBuddy AI/5.9.4 CLI/5.9.4';
+const WORKBUDDY_UA_CN = 'WorkBuddy/5.9.4 WorkBuddy/5.9.4 CLI/5.9.4';
 /**
  * CodeBuddy（腾讯 CodeBuddy，中国版），platform = ide。
  *
@@ -46,7 +58,7 @@ const WORKBUDDY_UA_CN = 'WorkBuddy/5.5.2 WorkBuddy/5.5.2 CLI/5.5.2';
  * `src/buddy.ts` / `src/buddy-auth.ts` 改为从本模块取值后即可删除）：
  * - `platform: 'ide'`          ↔ `src/buddy.ts`  `PLATFORM`
  * - `productCode: 'codebuddy'` ↔ `src/buddy.ts`  `BUDDY_PRODUCT_CODE`
- * - `userAgent: 'CodeBuddyIDE/1.106.1'` ↔ `src/buddy.ts`  `BUDDY_USER_AGENT`
+ * - `userAgent: 'CodeBuddyIDE/4.12.2'` ↔ `src/buddy.ts`  `BUDDY_USER_AGENT`
  * - `defaultCredentialRef: 'BUDDY_ACCESS_TOKEN'` ↔ `src/buddy-auth.ts`  `BUDDY_CREDENTIAL_REF`
  * - `endpoint`/`apiDomain`     ↔ `src/buddy.ts`  `API_ENDPOINT` / `API_DOMAIN`
  *
@@ -165,11 +177,32 @@ export const CODEBUDDY = {
     webBase: 'https://www.workbuddy.cn',
     displayName: 'CodeBuddy (腾讯)',
     productCode: 'codebuddy',
-    userAgent: 'CodeBuddyIDE/1.106.1',
+    userAgent: 'CodeBuddyIDE/4.12.2',
     // 中国版只有一条产品线，无需按模型分档：全部模型沿用 IDE UA。
     userAgentByModelFamily: [],
     attributionName: 'CodeBuddy',
-    clientVersion: '1.106.1',
+    // ⚠️⚠️ **本值 = 客户端 `product.json` 的 `genieVersion`**（2026-10-30 反编译实证，
+    // 不是猜的）：`extensions/genie` 的 `getPlatformVersion()` 实现是
+    // ```js
+    // const product = JSON.parse(readFileSync(join(env.appRoot, 'product.json')))
+    // if (product.genieVersion) return product.genieVersion   // ← 优先
+    // return version                                          // 兜底 = product.json.version
+    // ```
+    // 而 `CustomHeadersHttpProxyInterceptor` 里：
+    // ```js
+    // if (ci.platformVersion) {
+    //   headers['X-IDE-Version'] = ci.platformVersion
+    //   setCodeBuddyVersion(ci.platformVersion)   // ← UA 用同一个值
+    // }
+    // ```
+    // ⇒ `X-IDE-Version` 与 `User-Agent` **同源**（都取 `genieVersion`）。
+    // ⚠️ 本机 `CodeBuddy CN/resources/app/product.json` 实测：
+    // `version = 1.106.1`（VS Code 基底）而 **`genieVersion = 4.12.2`**（产品版本）
+    // ⇒ 发 `1.106.1` 是**发错了字段**（那是兜底值，只有在 `genieVersion` 缺失时才用）。
+    // ⚠️ 交叉验证：`WorkBuddyAI/.../cli/product.json` 的 `genieVersion = 5.9.4`，
+    // 与客户端「关于」里显示的 `版本: 5.9.4 (fa0a0901)` 一致 ⇒ 该字段确实是
+    // **对外报的版本**。⇒ 本仓 `WORKBUDDY.clientVersion` 的权威取值就是它。
+    clientVersion: '4.12.2',
     cliVersion: '2.137.1',
     defaultCredentialRef: 'BUDDY_ACCESS_TOKEN',
     appendSessionParams: false,
@@ -311,26 +344,31 @@ const WORKBUDDY_FALLBACK_MODELS = [
 /**
  * WorkBuddy 国际版（腾讯 WorkBuddy AI），platform = workbuddy-ai。
  *
- * 逆向自 `C:\Users\Jet\AppData\Local\Programs\WorkBuddyAI`（5.5.2）的 cli/product.json：
+ * 逆向自 `C:\Users\Jet\AppData\Local\Programs\WorkBuddyAI`（5.9.4）的 cli/product.json：
  * - `applicationName` = "workbuddy-ai"
  * - `endpoint` = "https://www.workbuddy.ai"（**与中国版不同**，模型池随区域变化）
  * - `authentication.attributes.platform` = "workbuddy-ai"
  * - `prefixPath` = "/plugin"（与中国版相同）
  *
- * 该产品**没有**每日签到积分接口（内核中只有 `/v2/billing/meter/get-dosage-notify`），
- * 因此 Jet Hub 不为其渲染「一键领取积分」按钮；积分领取在 CodeBuddy 侧完成。
+ * ## ⚠️ 2026-11-15 更正：签到**有**，成长任务**没有**
+ *
+ * 原文写「该产品**没有**每日签到积分接口（内核中只有 `/v2/billing/meter/get-dosage-notify`）」
+ * —— **这句话是错的**，它把「CLI 内核里没硬编码这个路径」当成了「后端没有这个端点」。
+ * 实测（GitHub issue #86）：国际版的签到端点与国内版**逐字同形**
+ * （`POST /v2/billing/meter/checkin-activity-status` 查状态、
+ * `POST /v2/billing/meter/daily-checkin` 领取），只有 baseURL 不同；同一个坑
+ * `src/credits.ts` 对余额端点 `get-user-resource` 已经记过一次。
+ * 能力表已据此改成 `dailyCheckin: true`（PR #87），
+ * 活跃上报/连登回读在 `src/workbuddy-intl-activity.ts`。
+ *
+ * **但「成长任务/成长中心」确实没有**（这一半仍然成立）：contributor 在 !62 复审中
+ * 实测确认 `www.workbuddy.ai` 后端无任务列表、无 claim 端点。故宿主侧
+ * `src/provider-credits.ts` 里**只有 buddy** 挂 `credits.afterClaim`，
+ * 客户端 `GROWTH_TASK_PROVIDERS` 也据此排除 `workbuddy`。
  *
  * ⚠️ 下面的 `claimBase` / `webBase` 是**占位值**（为满足 `BuddyProduct` 的必填形状），
- * 本产品**没有任何代码路径会读取它们** —— 原因有两层：
- *
- * 1. 成长任务的唯一入口是「一键领取积分」按钮，而该按钮由
- *    `supportsCredits = supportsDailyCheckin(provider)` 门控，`workbuddy` 在能力表里
- *    登记为 `dailyCheckin: false` ⇒ 按钮不渲染 ⇒ `runTasks: true` 传不进来；
- * 2. **更根本的是**：contributor 在 !62 复审中实测确认 `www.workbuddy.ai` 后端
- *    **根本没有成长中心**（无任务列表、无 claim 端点）。故这不是「等将来开放」，
- *    而是「该产品没有这个功能」。客户端 `GROWTH_TASK_PROVIDERS` 与宿主能力表
- *    （`src/provider-credits.ts` 里**只有 buddy** 挂 `credits.afterClaim`）
- *    都已据此**排除** `workbuddy`。
+ * 本产品**没有任何代码路径会读取它们**：成长任务的唯一入口是 `afterClaim`，
+ * 而 `workbuddy` 没挂它 ⇒ `runTasks: true` 传不进来。
  *
  *    ⚠️ 2026-10-08（Task 4）：宿主侧原先另有一张手抄的 `GROWTH_CAPABLE_PROVIDERS`
  *    集合，**已删除** —— 「哪家有成长中心」现在由「该家是否提供 `credits.afterClaim`」
@@ -364,11 +402,11 @@ export const WORKBUDDY = {
         { match: 'minimax-', ua: WORKBUDDY_UA_CN },
     ],
     attributionName: 'WorkBuddy',
-    clientVersion: '5.5.2',
-    cliVersion: '5.5.2',
+    clientVersion: '5.9.4',
+    cliVersion: '5.9.4',
     defaultCredentialRef: 'WORKBUDDY_ACCESS_TOKEN',
     appendSessionParams: true,
-    pluginVersion: '5.5.2',
+    pluginVersion: '5.9.4',
     // 国际版登录站与 API 域都是 www.workbuddy.ai（本机 5 条真实凭据的 iss 全是此值，
     // 且本产品的 `apiDomain` 自引入起就从未是 `.cn`）。
     // ⚠️ 这里列的是 `.ai` 的各 realm 主机形态。**没有 `.cn` 条目**：本机与 git 历史

@@ -3,7 +3,7 @@
  *
  * ## 这个 provider 从哪来（与上游其余 provider 的关系）
  *
- * 本仓库是 gitee `Johorion/deepseek-harness-codearts` 的 fork。上游 0.2.0-rc.3
+ * 本仓库是 gitee `iJetLi/deepseek-harness-codearts` 的 fork。上游 0.2.0-rc.3
  * **没有** modelscope / chatanywhere 两个 provider —— 它们是**本地 fork 独有的
  * 反代上游**（旧实现见 `dsh-codearts-auth@0.1.0` 的 `src/proxy/remote-upstream.ts`，
  * 由一个端口 8787 的 OpenAI 兼容反代按 priority 轮换）。2026-10-09 切到上游后
@@ -160,9 +160,94 @@ export interface ModelscopeFallbackModel {
  * 不做 Buddy 那样的「以兜底表为准」裁剪 —— 魔搭的模型池由平台侧随时增删，
  * 本地表必然滞后。⚠️ 本表只在**远端拉取失败**时生效。
  */
+/**
+ * ★★★ **ModelScope 国际版与国内版共用一个 provider，站点由账号凭据决定**（issue #215）。
+ *
+ * ## 为什么是「一个 provider + 账号级站点」而不是「两个 provider」
+ *
+ * 本仓对「同协议两站」有两种既有做法：
+ *
+ * | 做法 | 例子 |
+ * |---|---|
+ * | **两个 provider id** | `buddy` / `workbuddy`、`agnescode` / `agnescodeintl`、`minimax` / `minimaxintl`、`qodercn` / `qoder` |
+ * | **一个 provider、账号级区分** | 本文件现在这种（用户明确要求「模仿国际国内一个 provider，添加 key 时先选国际还是国内」）|
+ *
+ * 用户选择后者：**面板上只有一个 ModelScope 条目**，添加 Key 时选「国内 / 国际」，
+ * 每个账号记住自己的站点。好处是模型列表不会因为两家并排而混乱；
+ * 代价是**所有 URL 必须按账号解析**，不能再用模块级常量 —— 见下。
+ *
+ * ## 实测依据（2026-12-04，真机，四个端点全 200）
+ *
+ * | 用途 | 国内 | 国际 |
+ * |---|---|---|
+ * | 推理 / 目录 | `https://api-inference.modelscope.cn/v1` | `https://api-inference.modelscope.ai/v1` |
+ * | 余额（魔粒） | `https://www.modelscope.cn/openapi/v1/magicubes/balance` | `https://www.modelscope.ai/openapi/v1/magicubes/balance` |
+ * | 流水 / 签到判定 | `https://www.modelscope.cn/openapi/v1/...` | `https://www.modelscope.ai/openapi/v1/...` |
+ *
+ * 余额响应**逐字段同构**（`success` / `data.total_balance` / `available_balance` /
+ * `frozen_amount` / `is_disabled`），模型 id 都在同一命名空间规则下（`zai-org/GLM-5.2`）。
+ * ⇒ **协议层零差异，只有 host 的 TLD 不同**。
+ */
+export type ModelscopeRegion = 'cn' | 'intl';
+/** 一个站点的全部 host 侧入口。 */
+export interface ModelscopeSite {
+    /** 推理与目录（OpenAI 兼容 `…/v1`）。 */
+    baseUrl: string;
+    /** 余额端点（注意前缀是 `/openapi/`，不是 `/v1/` —— 本仓踩过 12 条 404）。 */
+    balanceUrl: string;
+    /** 网页站点根（签到/流水等走它的 `/openapi/v1/...`，Referer 也用它）。 */
+    siteBase: string;
+}
+/** 国内站（历史默认值）。 */
+export declare const MODELSCOPE_CN_SITE: ModelscopeSite;
+/** 国际站（`modelscope.ai`，2026-12-04 真机实测与国内站同构）。 */
+export declare const MODELSCOPE_INTL_SITE: ModelscopeSite;
+/**
+ * 按账号的站点选择解析站点入口。
+ *
+ * ⚠️ **缺省必须是国内站**：存量账号的凭据里没有 `region` 字段，
+ * 若缺省成国际站，升级后所有老账号会立刻打到 `.ai` 并认证失败（静默变成 401）。
+ */
+export declare function modelscopeSiteOf(region: ModelscopeRegion | undefined): ModelscopeSite;
 export declare const MODELSCOPE_FALLBACK_MODELS: readonly ModelscopeFallbackModel[];
 /** 该模型是否为本地兜底表里登记过的（远端目录爆炸时的收敛依据）。 */
 export declare function isKnownModelscopeModel(id: string): boolean;
+/**
+ * 在兜底表里查一个 id，**支持日期快照后缀**（Issue #12）。
+ *
+ * ## 为什么需要它
+ *
+ * 魔搭的推理目录 `/v1/models` **只下发 4 个字段**（`id` / `object` / `owned_by` /
+ * `created`）—— **没有 `modalities`、没有 `context_window`**。所以能力判据
+ * **必然**回落到本兜底表。而魔搭会**定期换快照 id**：
+ *
+ * - 兜底表登记的是某个快照（如 `deepseek-ai/DeepSeek-V4.1-Flash-1017`）；
+ * - 上游下个月可能换成 `…-1101`，或直接退回无后缀的 `…-Flash`；
+ * - 精确查找在任一条缝里都**恒不命中** ⇒ 那个模型被判成纯文本
+ *   （`supportsImage: false`）且 `contextWindow: 0`，而真机实测它能收图
+ *   （32×32 纯红 PNG 答 `Red`）。
+ *
+ * ## 匹配规则（按优先级，四条）
+ *
+ * 1. **精确命中**：兜底表里真有这个 id ⇒ 直接用它；
+ * 2. **剥快照后精确命中**：`id` 剥掉末尾日期段 == 某条目 `id` 剥掉日期段
+ *    ⇒ 同族，用它。⚠️ 这一条是**双向**的（`X-1017` ↔ `X` 互相能认），
+ *    所以兜底表登记的是快照还是无后缀**都不影响**；
+ * 3. **`-` 边界前缀**：`id` 以 `m.id + '-'` 开头（旧快照被新快照包含的形态，
+ *    例如表里是 `X`、远端给了 `X-1017`）—— 只认 `-` 边界，避免 `Foo` 误吞
+ *    `Foobar`（那不是快照，是另一个模型）；
+ * 4. **最长优先**：多个条目都命中时取 `m.id` 最长的，避免短 id 把更具体的
+ *    条目盖掉。
+ *
+ * ⚠️ **只用于「兜底」，绝不覆盖远端明确声明**：调用方必须先看远端
+ * `modalities` / `context_window`，只有它们缺失时才走这里。远端说「纯文本」
+ * 就是纯文本 —— 本函数不能反向推翻它（否则就是「声明支持但实际不支持」的
+ * 反方向错误，同样违反本仓库的硬约定）。
+ *
+ * @param id 归一化后的模型 id（`normalizeModelscopeModelId` 的结果）
+ * @returns 命中的兜底条目；没命中返回 `undefined`
+ */
+export declare function findModelscopeFallback(id: string): ModelscopeFallbackModel | undefined;
 export type ModelscopeErrorKind = 'rate_limit' | 'quota' | 'auth' | 'server' | 'transport' | 'invalid_request' | 'context_window';
 export interface ModelscopeErrorInfo {
     kind: ModelscopeErrorKind;
@@ -174,13 +259,15 @@ export interface ModelscopeErrorInfo {
 /**
  * 把一次失败的 HTTP 响应归类为语义化错误。
  *
- * ## ⚠️ 顺序即优先级（三条都来自本项目真实缺陷）
+ * ## ⚠️ 顺序即优先级（每条都来自本项目真实缺陷）
  *
- * 1. **限流/额度必须排在 auth 之前**：魔搭与同源的 chatanywhere 在额度耗尽时
- *    可能回 401/403 而不是 429（旧 fork `src/proxy/upstream.ts` 的
- *    `NON_RETRYABLE_CODES` 与 key-pool 的 `isQuotaLikeError` 就是为这个形态写的）。
- *    若先判状态码，用户看到的会是「API key 失效」——而他的唯一有效动作
- *    （等窗口恢复 / 换一个 key）被完全掩盖。
+ * 1. **⚠️ 401/403 先判，恒归 `auth`**（2026-10-31 对抗审计同批修，与 qiniu
+ *    `classifyQiniuError` 同步）：状态码与额度文案并存时**以状态码为准** ——
+ *    认证类是**账号态**、不是模型冷却，落 quota 会被 `markLimited` 写成
+ *    UTC+8 次日零点冷却，把认证故障放大成封池（loomy 2026-10-06「全池被封」
+ *    事故同型；不变式见 `docs/agent-notes/providers-loomy-raccoon-minimax.md`）。
+ *    原「额度耗尽可能回 401/403 故额度先判」的方向反了：宁可漏判额度
+ *    （不换号）不可误判成封号。
  * 2. **400 单独归 `invalid_request`**：魔搭对请求体形状极严格（见模块头的
  *    工具包装事故），把它归成 server/可重试会让 harness 白重试 5 次、
  *    每次都拿到同一个 400。

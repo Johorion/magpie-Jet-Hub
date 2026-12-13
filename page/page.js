@@ -7,28 +7,30 @@
 //   magpie.onTheme(fn)            主题或语言变了就调一次
 //   await magpie.read(name, p)    只有 package.json 里 magpie.permissions 声明的
 //                                 · providers:list → [{id, name}]
-//                                 · usage:summary  {period: today|7d|30d}
-//                                   → {calls, errors, input, output, cacheRead, cost, models:[…]}
+//                                   （只用来数有几家、判断本体装没装进来；
+//                                     用量不在这里读 —— 那是 magpie 自己 Usage 页的事）
 //   await magpie.options.get()    本插件自己的选项
 //   await magpie.options.set(o)   写回（窗口限 1 秒 1 次）
 //
 // 模型目录读不到（页面不能联网，providers:list 也不给模型），所以用
-// page/models.js 里的快照，由 scripts/snapshot-models.mjs 生成。
+// page/models.js 里的快照，由 scripts/snapshot-models.mjs 生成。快照只用于
+// 三件事：设置页的默认模型下拉、顶部的模型计数、控制台地址（快照里一并写了）。
 
-const CATALOG = window.JET_HUB_CATALOG || { models: [], providers: {}, generatedAt: '', gateway: 'http://127.0.0.1:3425' }
+// 对外网关的**兜底**地址：真值来自 page/models.js 快照的 `gateway` 字段，而那个
+// 字段由 scripts/snapshot-models.mjs 写入（可用 JET_HUB_USER_GATEWAY 覆盖，与
+// src/container.mjs 的 DEFAULT_USER_GATEWAY 同一个值）。这里只兜「快照还没生成
+// 或字段缺失」的情况，别在三处各写一份裸字面量。
+const DEFAULT_USER_GATEWAY = 'http://127.0.0.1:3425'
+
+const CATALOG = window.JET_HUB_CATALOG || { models: [], providers: {}, generatedAt: '', gateway: DEFAULT_USER_GATEWAY }
 
 /* 每个本体 provider 都是独立的 magpie provider：jet-hub / jet-hub-codearts / …
    模型 id 形如 `jet-hub-codearts/deepseek-v4.1-flash`（第一段是 provider id）。 */
 const isOurs = (seg) => seg === 'jet-hub' || String(seg).startsWith('jet-hub-')
-const providerSeg = (id) => String(id || '').split('/')[0]
 
 const state = {
-  options: { model: '', period: 'today', prefix: true },
-  period: 'today',
+  options: { model: '', prefix: true },
   snippet: 'curl',
-  query: '',
-  allOpen: false,
-  onlyMine: true,
 }
 
 /* ── 小工具 ───────────────────────────── */
@@ -49,29 +51,142 @@ function setState(text, tone) {
   s.dataset.tone = tone
 }
 
-function num(n) {
-  if (n == null) return '—'
-  if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B'
-  if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M'
-  if (n >= 1e4) return (n / 1e3).toFixed(1) + 'k'
-  return String(n)
-}
-const comma = (n) => (n == null ? '—' : Number(n).toLocaleString('en-US'))
 
-async function copy(text, btn) {
+/* 按钮文案临时改一下，1.6 秒后还原。原文存在 dataset 里，连点不会串。 */
+function flash(btn, text, ok = false) {
+  if (!btn) return
+  // ⚠️ 用 hasOwnProperty 判「存过没」而不是 `if (!dataset.label)`：按钮文案为空串时
+  // 后者会把 "" 再存一次、还原时又因空串 falsy 而不还原 ⇒ 按钮永久停在「已复制」。
+  if (!Object.prototype.hasOwnProperty.call(btn.dataset, 'label')) {
+    btn.dataset.label = btn.textContent
+    btn.dataset.html = btn.innerHTML
+  }
+  btn.textContent = text
+  // 只有成功才变绿：失败文案（「复制失败」「没有可复制的内容」）也走这个函数，
+  // 无条件设 data-done 会让失败看起来像成功。
+  // ⚠ 失败时还要**主动删掉**上一次留下的 `data-done`（2026-11-11 审计实测复现）：
+  // 1.6 秒窗口内先成功、再失败时，按钮会同时是「绿色成功态」+「复制失败」文案 ——
+  // 正是上面这句注释要避免的形态。`data-done` 是个布尔态，两条边都得有。
+  if (ok) btn.dataset.done = '1'
+  else delete btn.dataset.done
+  clearTimeout(Number(btn.dataset.flashTimer) || 0)
+  btn.dataset.flashTimer = String(setTimeout(() => {
+    // 用 innerHTML 还原：按钮里若有 <span class="ico"> 之类子元素，textContent 会把它们拍平
+    if (btn.dataset.html !== undefined) btn.innerHTML = btn.dataset.html
+    else btn.textContent = btn.dataset.label
+    delete btn.dataset.done
+  }, 1600))
+}
+
+/* 老办法写剪贴板：造一个屏幕外的 textarea，选中后 execCommand('copy')。
+   不需要权限、不需要安全上下文，在沙箱 iframe 里也能用。 */
+function copyByExecCommand(text) {
+  let ok = false
+  let ta
+  // 造 textarea 会把焦点抢走（原焦点变成 body）。记下来，结束时还回去 ——
+  // magpie 自己的 copyByCommand 也是这么做的（internal/gui/assets/app.js）。
+  const was = document.activeElement
   try {
-    await navigator.clipboard.writeText(text)
-    if (btn) {
-      const old = btn.textContent
-      btn.dataset.done = '1'
-      btn.textContent = '已复制'
-      setTimeout(() => { btn.textContent = old; delete btn.dataset.done }, 1400)
-    }
-    return true
+    ta = document.createElement('textarea')
+    ta.value = text
+    ta.setAttribute('readonly', '')
+    ta.style.cssText = 'position:fixed;top:-1000px;left:-1000px;opacity:0'
+    document.body.append(ta)
+    ta.select()
+    ta.setSelectionRange(0, text.length)
+    ok = document.execCommand('copy')
   } catch {
-    if (btn) { btn.textContent = '复制失败'; setTimeout(() => { btn.textContent = '复制' }, 1400) }
+    ok = false
+  } finally {
+    if (ta) ta.remove()
+    if (was && typeof was.focus === 'function' && was !== document.body) {
+      try { was.focus({ preventScroll: true }) } catch { /* 焦点还回去失败不影响复制结果 */ }
+    }
+  }
+  return ok === true
+}
+
+/* 直接对当前选区执行 copy —— 配合 selectTextOf 用。 */
+function copySelection() {
+  try {
+    return document.execCommand('copy') === true
+  } catch {
     return false
   }
+}
+
+/* 前两级都失败时，把目标内容选中，让用户自己按 Ctrl+C。 */
+function selectTextOf(node) {
+  if (!node) return false
+  try {
+    if (typeof node.select === 'function') {
+      node.focus()
+      node.select()
+      return true
+    }
+    const range = document.createRange()
+    range.selectNodeContents(node)
+    const sel = window.getSelection()
+    if (!sel) return false
+    sel.removeAllRanges()
+    sel.addRange(range)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/* 复制走三级降级。下面这条是实测出来的（CDP 起真 Edge，复刻 magpie 的加载条件：
+   <iframe sandbox="allow-scripts" allow="" referrerpolicy="no-referrer"> + pagePolicy() 的完整 CSP）。
+
+   ⚠️ 根因是 **Permissions Policy**，不是「文档没有焦点」：
+   magpie 给插件页 iframe 设了 allow=""（internal/gui/assets/pluginpages.js 里
+   f.setAttribute("allow", "")），等于把 clipboard-write 从本页彻底关掉 ⇒
+     writeText 抛 NotAllowedError: The Clipboard API has been blocked because of a
+     permissions policy applied to the current document.
+   对照实验证实了因果：allow="" + CSP → 该错误；去掉 sandbox 指令仍是该错误；
+   而 allow="clipboard-write; clipboard-read" → writeText 直接成功。
+   （所以别去调「焦点」——那不是在 magpie 里失败的原因。）
+
+   顺带纠正一个易混点：sandbox 没有 allow-same-origin 时，不透明源体现在
+   self.origin === "null"，而 location.origin 仍是正常 URL；两者不要混着说。
+
+   三级降级：
+   ① navigator.clipboard —— 普通网页（含控制台 http://127.0.0.1:18500）最稳；
+   ② execCommand('copy') —— 先选中真实目标再 copy，不依赖权限与安全上下文，
+      沙箱 iframe 里也能用（实测四个按钮全走这一级成功）；
+   ③ 选中目标文本 + 提示手动复制 —— 万一浏览器连 execCommand 也禁了。 */
+async function copy(text, btn, target) {
+  const val = String(text ?? '')
+  if (val === '') {
+    flash(btn, '没有可复制的内容')
+    return false
+  }
+  if (window.isSecureContext && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(val)
+      flash(btn, '已复制', true)
+      return true
+    } catch {
+      /* 沙箱 iframe 里必定走到这里，继续降级 */
+    }
+  }
+  // 先试「选中真实目标 → copy」：选区落在用户看得见的元素上，比临时 textarea 稳。
+  // 实测（真 Edge + 真实鼠标点击）：这一级返回 true，剪贴板真的写进去了。
+  if (selectTextOf(target) && copySelection()) {
+    flash(btn, '已复制', true)
+    return true
+  }
+  if (copyByExecCommand(val)) {
+    flash(btn, '已复制', true)
+    return true
+  }
+  if (selectTextOf(target)) {
+    flash(btn, '已选中，按 Ctrl+C', true)
+    return true
+  }
+  flash(btn, '复制失败')
+  return false
 }
 
 /* `jet-hub-codearts/deepseek-v4.1-flash` → `codearts/deepseek-v4.1-flash`
@@ -80,8 +195,9 @@ function bare(id) {
   const s = String(id || '')
   const seg = s.split('/')[0]
   if (!isOurs(seg)) return s
-  const magpieId = seg === 'jet-hub' ? 'jet-hub' : seg.slice('jet-hub-'.length)
-  const upstream = magpieId === 'jet-hub' ? 'jet-hub-auto' : magpieId
+  // 两个路由组（本体 `aggregate` / `jet-hub-auto`）不注册成 magpie provider，
+  // 所以这里只有 `jet-hub-<本体名>` 一种形态，剥掉前缀就是本体 id。
+  const upstream = seg.slice('jet-hub-'.length)
   return `${upstream}/${s.slice(seg.length + 1)}`
 }
 
@@ -90,16 +206,10 @@ function modelId(m) {
   return state.options.prefix ? id : bare(id)
 }
 
-function providerOf(model) {
-  return CATALOG.providers?.[providerSeg(model)] || null
-}
-
-const providerName = (model) => providerOf(model)?.name || String(model || '').split('/')[0]
-
 /* ── 接入：代码片段 ───────────────────── */
 
 function snippetFor(lang) {
-  const gw = CATALOG.gateway || 'http://127.0.0.1:3425'
+  const gw = CATALOG.gateway || DEFAULT_USER_GATEWAY
   const model = modelId(state.options.model || CATALOG.models[0] || 'workbuddy/deepseek-v4.1-flash')
   if (lang === 'python') {
     return `# pip install openai
@@ -150,167 +260,6 @@ function drawSnippet() {
   }
 }
 
-/* ── 模型 ─────────────────────────────── */
-
-function drawModels() {
-  const box = $('#groups')
-  box.replaceChildren()
-  const models = CATALOG.models || []
-  const q = state.query.trim().toLowerCase()
-
-  if (!models.length) {
-    box.append(el('p', 'wait', '快照里一个模型都没有。账号登录后跑一次 node scripts/snapshot-models.mjs。'))
-    $('#modelsHint').textContent = ''
-    return
-  }
-
-  // 按 provider 分组
-  const groups = new Map()
-  for (const m of models) {
-    const seg = m.split('/')[0]
-    if (!groups.has(seg)) groups.set(seg, [])
-    groups.get(seg).push(m)
-  }
-
-  const rows = [...groups.entries()].sort((a, b) => b[1].length - a[1].length)
-  let shown = 0
-  let closed = 0
-
-  for (const [seg, list] of rows) {
-    const hit = q ? list.filter((m) => m.toLowerCase().includes(q) || seg.includes(q)) : list
-    const name = CATALOG.providers?.[seg]?.name || seg
-    const nameHit = q && (name.toLowerCase().includes(q) || seg.includes(q))
-    if (!hit.length && !nameHit) continue
-    shown += hit.length || list.length
-
-    const detail = el('details', 'group')
-    // ⚠️ 全量目录可能一家 540 条（cline 实测）。默认全展开会把页面撑爆，
-    //    所以只在搜索时自动展开；点「全部展开」才全开。
-    detail.open = Boolean(q) || state.allOpen
-    const sum = el('summary')
-    sum.append(el('span', '', name), el('span', 'pid', seg), el('span', 'n', `${list.length}`))
-    detail.append(sum)
-    const wrap = el('div', 'mlist')
-    for (const m of (hit.length ? hit : list)) {
-      const info = CATALOG.detail?.[m]
-      if (info?.disabled) closed += 1
-      const chip = el('button', 'mid')
-      chip.type = 'button'
-      chip.title = '点一下复制 ' + modelId(m) + (info?.disabled ? '（已在 Jet Hub 关闭，需在控制台打开才能用）' : '')
-      if (info?.disabled) chip.dataset.off = '1'
-      const label = state.options.prefix ? m : bare(m)
-      chip.append(document.createTextNode(label))
-      chip.onclick = () => copy(modelId(m), chip).then((ok) => {
-        if (ok) { chip.dataset.done = '1'; chip.textContent = '已复制 ' + modelId(m); setTimeout(() => { chip.replaceChildren(document.createTextNode(label)); delete chip.dataset.done }, 1400) }
-      })
-      wrap.append(chip)
-    }
-    detail.append(wrap)
-    box.append(detail)
-  }
-
-  if (!shown) box.append(el('p', 'wait', `没有匹配「${state.query}」的模型`))
-
-  const when = CATALOG.catalogAt ? new Date(CATALOG.catalogAt).toLocaleString('zh-CN', { hour12: false }) : '未知'
-  $('#modelsHint').textContent =
-    `上游全量 ${models.length} 个模型 / ${rows.length} 个供应商，目录取自 ${when}（${CATALOG.source || '快照'}）。` +
-    (closed ? `其中 ${closed} 个在 Jet Hub 里是关闭状态（灰的），要先去控制台打开。` : '') +
-    ' 上游新上模型后跑 node scripts/snapshot-models.mjs 刷新。'
-}
-
-/* ── 用量 ─────────────────────────────── */
-
-function tile(k, v, unit) {
-  const t = el('div', 'tile')
-  t.append(el('span', 'k', k))
-  const val = el('span', 'v', v)
-  if (unit) val.append(el('span', 'u', unit))
-  t.append(val)
-  return t
-}
-
-function isMine(name) {
-  const seg = String(name || '').split('/')[0]
-  return Object.prototype.hasOwnProperty.call(CATALOG.providers || {}, seg)
-}
-
-async function drawUsage() {
-  const box = $('#tiles')
-  let data
-  try {
-    data = await magpie.read('usage:summary', { period: state.period })
-  } catch (err) {
-    box.replaceChildren(el('span', 'wait', '读不到用量：' + (err?.message || err)))
-    $('#utable').hidden = true
-    return
-  }
-
-  box.replaceChildren(
-    tile('请求', comma(data.calls)),
-    tile('失败', comma(data.errors)),
-    tile('输入 token', num(data.input)),
-    tile('输出 token', num(data.output)),
-    tile('缓存命中', num(data.cacheRead)),
-    tile('费用', data.cost ? '$' + Number(data.cost).toFixed(2) : '$0'),
-  )
-
-  const all = Array.isArray(data.models) ? data.models : []
-  const list = state.onlyMine ? all.filter((m) => isMine(m.model)) : all
-  const tbody = $('#ubody')
-  tbody.replaceChildren()
-
-  if (!list.length) {
-    $('#utable').hidden = true
-    $('#usageHint').textContent = state.onlyMine
-      ? '这个周期里还没有走过 Jet Hub 模型的请求（取消下面「只看 Jet Hub 的模型」可看全部）。'
-      : '这个周期里还没有请求。'
-    return
-  }
-
-  $('#utable').hidden = false
-  const max = Math.max(...list.map((m) => m.calls || 0), 1)
-  for (const m of list) {
-    const tr = el('tr')
-    const name = el('td', 'mname', m.model)
-    if (isMine(m.model)) name.append(el('span', 'tag', providerSeg(m.model)))
-    tr.append(name)
-    tr.append(el('td', 'num', comma(m.calls)))
-    tr.append(el('td', 'num', num(m.input)))
-    tr.append(el('td', 'num', num(m.output)))
-    tr.append(el('td', 'num', m.cost ? '$' + Number(m.cost).toFixed(3) : '—'))
-    const barCell = el('td')
-    const bar = el('div', 'bar')
-    bar.style.width = Math.max(2, Math.round(((m.calls || 0) / max) * 100)) + '%'
-    barCell.append(bar)
-    tr.append(barCell)
-    tbody.append(tr)
-  }
-
-  const since = data.since ? new Date(data.since).toLocaleString('zh-CN', { hour12: false }) : ''
-  $('#usageHint').textContent = `周期 ${data.period}${since ? '，从 ' + since + ' 起' : ''}；最多列 20 个模型。用量是整个 magpie 网关的，按模型名归集；费用是 magpie 自己按价格表算的，没配价格的模型排不上价，显示 —。`
-}
-
-/* ── 供应商 ───────────────────────────── */
-
-function drawProviders() {
-  const box = $('#provs')
-  box.replaceChildren()
-  const have = new Set((CATALOG.models || []).map((m) => m.split('/')[0]))
-  const entries = Object.entries(CATALOG.providers || {})
-  // 有模型的排前面
-  entries.sort((a, b) => Number(have.has(b[0])) - Number(have.has(a[0])) || a[1].name.localeCompare(b[1].name))
-  for (const [id, p] of entries) {
-    const card = el('div', 'prov')
-    const pn = el('div', 'pn')
-    if (have.has(id)) pn.append(el('span', 'dot'))
-    pn.append(el('span', '', p.name))
-    card.append(pn, el('div', 'pi', id))
-    const n = (CATALOG.models || []).filter((m) => m.split('/')[0] === id).length
-    card.append(el('div', 'pd', n ? `${n} 个模型` : (p.desc || '未登录 / 无模型')))
-    box.append(card)
-  }
-}
-
 /* ── 设置 ─────────────────────────────── */
 
 function drawSettings() {
@@ -318,14 +267,12 @@ function drawSettings() {
   sel.replaceChildren(new Option('（不设置）', ''))
   for (const m of CATALOG.models || []) sel.append(new Option(modelId(m), m))
   sel.value = state.options.model || ''
-  $('#optPeriod').value = state.options.period || 'today'
   $('#optPrefix').checked = state.options.prefix !== false
 }
 
 async function saveSettings() {
   const out = {
     model: $('#optModel').value || '',
-    period: $('#optPeriod').value || 'today',
     prefix: $('#optPrefix').checked,
   }
   const note = $('#saveState')
@@ -335,7 +282,7 @@ async function saveSettings() {
     note.textContent = '已保存'
     note.dataset.tone = 'ok'
     drawSnippet()
-    drawModels()
+    drawSettings()
   } catch (err) {
     note.textContent = '保存失败：' + (err?.message || err)
     note.dataset.tone = 'bad'
@@ -347,34 +294,58 @@ async function saveSettings() {
 
 /* 控制台地址：页面拿不到插件运行时端口（沙箱，connect-src 'none'），
    所以地址由快照脚本一并写进 models.js（`JET_HUB_CATALOG.console`）；
-   快照里没有时才退回默认 18500。 */
+   快照里没有时才退回默认 18500。
+   
+   ⚠️ 快照里**模型目录和控制台地址出自同一个宿主**（脚本从活宿主的 /__meta 一次性
+   取），所以这里的端口就是模型数对应那台的端口。页面别再自己猜端口：猜必错，
+   实测有两个宿主同时在跑、地址文件指向第三台死端口的情况。 */
 const CON_PORT_DEFAULT = '18500'
 
+function catalog() {
+  return (typeof window.JET_HUB_CATALOG === 'object' && window.JET_HUB_CATALOG) ? window.JET_HUB_CATALOG : {}
+}
+
 function conUrl() {
-  const fromSnap = (typeof window.JET_HUB_CATALOG === 'object' && window.JET_HUB_CATALOG)
-    ? window.JET_HUB_CATALOG.console
-    : undefined
+  const fromSnap = catalog().console
   if (typeof fromSnap === 'string' && /^https?:\/\//.test(fromSnap)) return fromSnap
   return `http://127.0.0.1:${CON_PORT_DEFAULT}/`
 }
 
+/** 快照里除控制台宿主外还有别的宿主在跑时，返回它们的端口列表（没有就是空）。 */
+function otherHosts() {
+  const c = catalog()
+  const mine = String(c.consolePort || '')
+  return (Array.isArray(c.hosts) ? c.hosts : []).filter((h) => String(h?.port || '') && String(h.port) !== mine)
+}
+
 function fillConsole() {
   const box = $('#conUrlBox')
-  if (box) box.value = conUrl()
+  const url = conUrl()
+  if (box) box.value = url
   // 快照里的地址可能不是 18500，提示文案要跟着走，别让用户以为写死了
   const note = $('#conUrlNote')
-  if (note) {
-    const snapAt = (window.JET_HUB_CATALOG || {}).generatedAt
-    note.textContent = snapAt
-      ? `地址来自 ${String(snapAt).slice(0, 19).replace('T', ' ')} 的快照（端口随占用自动变，重跑 snapshot-models 更新）`
-      : `端口默认 18500，被占用时会自动 +1。准确端口见 ~/.config/magpie/jet-hub-console.json 的 url 字段。`
-  }
+  if (!note) return
+  const c = catalog()
+  const at = c.generatedAt ? String(c.generatedAt).slice(0, 19).replace('T', ' ') : ''
+  const port = String(c.consolePort || '').trim()
+  const where = port ? `端口 ${port}` : '端口未知'
+  const how = c.consoleFrom === 'probe'
+    ? '这台是实测在跑的宿主'
+    : c.consoleFrom === 'file'
+      ? '⚠ 一个宿主都没探通，地址退回 jet-hub-console.json（可能是死端口）'
+      : '⚠ 快照里没有地址，退回默认值'
+  const others = otherHosts()
+  const extra = others.length
+    ? ` ⚠ 另有 ${others.length} 个宿主在跑（:${others.map((h) => h.port).join('、:')}）—— 本页的模型数属 :${port}，连另一台看到的账号会不同。`
+    : ''
+  note.textContent = at
+    ? `${where}（${how}）；模型目录与这个地址出自同一宿主，快照时间 ${at}。${extra}`
+    : `${where}（${how}）。模型目录与这个地址出自同一宿主。${extra}`
 }
 
 function showTab(name) {
   for (const b of $$('#tabs button')) b.setAttribute('aria-selected', String(b.dataset.tab === name))
   for (const p of $$('.panel')) p.hidden = p.dataset.panel !== name
-  if (name === 'usage') drawUsage()
   if (name === 'console') fillConsole()
 }
 
@@ -402,8 +373,6 @@ async function main() {
     const got = await magpie.options.get()
     if (got && typeof got === 'object') state.options = Object.assign({}, state.options, got)
   } catch { /* 用默认值 */ }
-  state.period = state.options.period || 'today'
-  $('#periods') && [...$$('#periods button')].forEach((b) => b.setAttribute('aria-selected', String(b.dataset.period === state.period)))
 
   // 供应商在不在
   try {
@@ -420,23 +389,20 @@ async function main() {
 
   // 静态部分
   drawSnippet()
-  drawModels()
-  drawProviders()
   drawSettings()
 
   const reads = {
-    'providers:list': '供应商的 id 和名字',
-    'usage:summary': '用量总计与前 20 个模型',
+    'providers:list': '供应商的 id 和名字（只用来数有几家、判断有没有装进来）',
   }
   const ul = $('#reads')
   ul.replaceChildren()
-  for (const name of ['providers:list', 'usage:summary']) {
+  for (const name of ['providers:list']) {
     const li = el('li')
     li.append(el('code', '', name), el('span', '', '— ' + reads[name]))
     ul.append(li)
   }
 
-  $('#gateway').textContent = CATALOG.gateway || 'http://127.0.0.1:3425'
+  $('#gateway').textContent = CATALOG.gateway || DEFAULT_USER_GATEWAY
   $('#prefix').textContent = 'jet-hub-<provider>/'
   $('#ver').textContent = 'magpie-jet-hub'
 
@@ -450,32 +416,11 @@ async function main() {
   for (const b of $$('button[data-copy]')) {
     b.onclick = () => {
       const target = $(b.dataset.copy)
-      if (target) copy(target.textContent, b)
+      // <input readonly> 的 textContent 恒为空，值在 value 上（控制台地址框就是这种）；
+      // 第三个参数是降级用的目标节点 —— 前面两级都写不进剪贴板时选中它让用户手动复制
+      if (target) copy(target.value ?? target.textContent, b, target)
     }
   }
-
-  $('#q').oninput = (e) => { state.query = e.target.value; drawModels() }
-
-  $('#expand').onclick = () => {
-    state.allOpen = !state.allOpen
-    for (const d of $$('#groups details')) d.open = state.allOpen
-    $('#expand').textContent = state.allOpen ? '全部折叠' : '全部展开'
-  }
-
-  $('#copyAll').onclick = () => {
-    const ids = (CATALOG.models || []).map(modelId).join('\n')
-    copy(ids, $('#copyAll'))
-  }
-
-  for (const b of $$('#periods button')) {
-    b.onclick = () => {
-      state.period = b.dataset.period
-      for (const x of $$('#periods button')) x.setAttribute('aria-selected', String(x === b))
-      drawUsage()
-    }
-  }
-
-  $('#onlyMine').onchange = (e) => { state.onlyMine = e.target.checked; drawUsage() }
 
   $('#save').onclick = saveSettings
   $('#optPrefix').onchange = () => { /* 保存后生效 */ }

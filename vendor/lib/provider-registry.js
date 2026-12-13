@@ -121,8 +121,16 @@ export const PROVIDER_REGISTRY = Object.freeze([
         label: 'WorkBuddy (国际版)',
         displayName: 'WorkBuddy (国际版)',
         logoClass: 'workbuddy',
-        // ⚠️ 国际版后端**没有**签到接口（内核里只有 `get-dosage-notify` 用量通知）。
-        credits: { balance: true, dailyCheckin: false },
+        /**
+         * ⚠️ 2026-11-15 更正为 `dailyCheckin: true`。
+         *
+         * 原先写 `false` 的依据是「内核里没有 `checkin-*` 字面量」—— 但签到端点是
+         * **前端**直接调的，内核里从来不会有。国际版与国内版端点逐字同形，只是
+         * baseURL 不同（实证见 `docs/agent-notes/providers-workbuddy-intl-checkin.md`）。
+         * ⚠️ 这一格是**客户端「一键签到」按钮的开关**（客户端能力表从本表派生）：
+         * 置 `true` 才会渲染按钮，置 `false` 时后端能力再全也点不到。
+         */
+        credits: { balance: true, dailyCheckin: true },
         creditPackages: true,
         permanentLock: true,
         usesExpiryWindow: true,
@@ -275,11 +283,14 @@ export const PROVIDER_REGISTRY = Object.freeze([
         label: 'Raccoon (商汤)',
         displayName: 'Raccoon (商汤)',
         logoClass: 'raccoon',
-        // ⚠️ 不登记 `dailyCheckin`，且**这不是遗漏**：实测「每日 300 积分」是服务端
-        //    按日自动发放的（账单 `biz_type: 'daily_grant'`），**没有可调用的签到端点**。
-        //    登记它会让用户每次点击都必然失败。
+        // ⚠️ `dailyCheckin: true`（2026-11-15 真实账号复验后登记）。
+        //    旧注释「每日 300 由服务端自动发放、没有可调用的签到端点」是**误判** ——
+        //    那次只翻了 `/points/v1|v2`（`sign_in` / `check_in` / `daily` 确实全 404），
+        //    漏了**办公端**的 `GET /api/web/office/v3/setting_info`：带桌面端身份头
+        //    访问一次即按天幂等结算当日每日积分（3 个真实账号实测各 +300）。
+        //    实现在 `raccoon-credits.ts` 的 `claimRaccoonDailyCheckin`。
         //    `onboardingTasks` 是 3000 分的**幂等一次性**桌面端登录奖励。
-        credits: { balance: true, onboardingTasks: true },
+        credits: { balance: true, dailyCheckin: true, onboardingTasks: true },
         settingsNamespace: 'llm-raccoon',
         channel: true,
     },
@@ -661,9 +672,8 @@ export const PROVIDER_REGISTRY = Object.freeze([
          *    全部复用国内版那一套，只有 `AUTOCLAW_INTL` 配置不同
          *    （与 `minimaxintl` 同纪律：复制会让同类缺陷修两遍）。
          *
-         * ⚠️ **当前登录尚未接入**：Z.ai OAuth 的 `state.nh` 来源未知
-         *    （`client_id` 与 `state.dh = SHA256(deviceId)` 已逆向确认）。
-         *    在打通之前本渠道只能手工注入 token 使用。
+         * ⚠️ **登录**：Z.ai OAuth，**已于 2026-11-02 接入**（此前写的是「尚未接入、只能手工注入 token」）。
+         *    `state.nh` 仍未解，实现改为不生成 state、只透传（见 `AUTOCLAW_INTL` 的注释）。
          */
         id: 'autoclawintl',
         label: 'AutoClaw (国际版)',
@@ -726,11 +736,8 @@ export const PROVIDER_REGISTRY = Object.freeze([
         // ⚠️ **与 opencode 的关键差异**（别把两者当同一格）：opencode 的「余额」是
         // 本地派生的**通道可用性**（零网络）；魔搭是**云侧真读数**，走 `credits` 域的
         // `fetchBalanceDetailed`（三种失败的用户动作不同，故不用笼统的 `fetchBalance`）。
-        credits: { balance: true, dailyCheckin: false },
-        // ⚠️ 无签到：额度是**每日自动刷新**（每账号 250 魔粒、UTC+8 零点重置，
-        //    旗舰档每次扣 2），**没有「领取」动作、也没有签到 API**。
-        //    宿主侧 credits.claimAll 仍要显式回一句可读错误（见 jet-hub-rpc.ts），
-        //    否则自动签到会把它记成 **failed** 而不是 **inactive**。
+        // 魔粒由网页登录触发发放，渠道可单独退出全局自动签到。
+        credits: { balance: true, dailyCheckin: true },
         //
         // ⚠️⚠️ **登记 `rateLimit: false`（用户要求，2026-10-17）** —— 这**不是**能力缺失，
         //    是**产品取舍**，两者的区别必须留在注释里：
@@ -747,6 +754,36 @@ export const PROVIDER_REGISTRY = Object.freeze([
         //    「探测材料齐全但入口刻意关闭」。**别把它当成漏登记**。
         //    ⚠️ 前两行那条「不登记 rateLimit：魔搭确实会回 429…」的旧注释已被本条取代。
         rateLimit: false,
+        // ⚠️ 不登记 accountTest / creditPackages / permanentLock / usesExpiryWindow
+        //    —— 全部省略 = false，与能力实情一致。
+        // ⚠️ 不登记 settingsNamespace：它不在老契约（≤0.1.6）的 namespace 清单里。
+        channel: true,
+    },
+    {
+        id: 'qiniu',
+        label: 'Qiniu (七牛云)',
+        displayName: 'Qiniu (七牛云)',
+        logoClass: 'qiniu',
+        // ⚠️⚠️ **balance: false 是实测结论，不是「还没接线」**（2026-10-29）。
+        //
+        // 七牛云 AI（Token Plan MaaS）的用量与计费**只在控制台可见**：官方文档与
+        // 全站 REST 端点实测均**无余额/额度查询接口**，也没有签到端点（订阅额度按周
+        // 刷新、周期内清零不结转；免费活动额度才是按日）。
+        // ⇒ src/qiniu-credits.ts **刻意不存在**，provider-credits.ts 的 creditsTable
+        //   也不登记它。「查不到」与「没接线」的区别必须留在注释里，否则后人会把
+        //   本条当成漏登记，去补一个编造的余额读数。
+        //
+        // ⚠️ 连带影响（三处都已按此判据处理，别只改这里）：
+        //   - 不进 aggregate-expiry.ts 的 WIRED_EXPIRY_PROVIDERS（无余额 ⇒ 无临期档
+        //     可折算），并在 expiry-runtime-parity.spec.ts 的 NOT_EXPIRY_WIRED 登记；
+        //   - 不进 credits-balance-self-heal.spec.ts 的正向派生判据（那条按
+        //     credits.balance === true 过滤），但仍须在 SELF_HEAL_EXEMPT 显式豁免。
+        credits: { balance: false, dailyCheckin: false },
+        // ⚠️ **rateLimit 省略（= true）**：本适配器**确实会写** modelRateLimits
+        //   （src/qiniu-adapter.ts 的 qiniuRetryAfterMs：429 走指数退避、额度类对齐
+        //   UTC+8 次日零点），接线层也注入了 markLimited ⇒ 「重测 / 重置」两个按钮
+        //   都该保留。与 modelscope 的 rateLimit: false（用户取舍关闭入口）**不同源**，
+        //   不要照抄成 false。
         // ⚠️ 不登记 accountTest / creditPackages / permanentLock / usesExpiryWindow
         //    —— 全部省略 = false，与能力实情一致。
         // ⚠️ 不登记 settingsNamespace：它不在老契约（≤0.1.6）的 namespace 清单里。
@@ -805,7 +842,11 @@ export const PROVIDER_REGISTRY = Object.freeze([
          *
          * 原注释写的是「推理已通但 `channel: true` 会点燃 9 个 spec / 11 条派生登记，先补齐再翻」。
          * ⚠️⚠️ 但那是**流程理由，不是产品理由** —— 2026-10-22 对抗审计指出：
-         * `channel` 在**生产代码里零个读取点**（全仓普查，唯一消费者是 tests/），
+         * `channel` 在**生产代码里零个读取点**（全仓普查，唯一消费者是 tests/）——
+         * ⚠️ **2026-11-15 起不再成立**：`src/jet-hub-rpc.ts` 的 `noModelLeg`
+         * （`provider.setEnabled` 关闭方向）读 `descriptorOf(provider)?.channel === false`，
+         * 这是**第一个生产读取点**。新增「自报非模型渠道」的 provider 时，那一腿会决定
+         * 它能否在目录为空时被关闭 ⇒ 别再按「没人读 channel」来推断影响面。
          * 而 `false` 造成两个**用户可见**缺口：
          * - 它的模型**永不进聚合目录与轮换候选**（`AGGREGATE_CHANNELS` 缺它）；
          * - `credits-balance-self-heal.spec.ts` 用 `d.channel && d.credits.balance` 派生期望集合
@@ -834,6 +875,496 @@ export const PROVIDER_REGISTRY = Object.freeze([
         //    `POST /api/points/check-in/init`（查状态）→ `POST /api/points/check-in`（执行）；
         //    幂等判据是 `init` 的 `can_check_in`。原语 `claimCodelyDailyCheckIn`。
         credits: { balance: true, dailyCheckin: true },
+    },
+    {
+        /**
+         * **MonkeyCode 国内站**（`monkeycode`，`monkeycode-ai.com`，2026-11-02）。
+         *
+         * ⚠️⚠️ **这里只有一条通道**：`proxy.monkeycode-ai.com` + `oma_…`（36 位）
+         *    + `signing_secret`（48 位）+ `X-OhMyAgent-Signature`（HMAC-SHA256）。
+         *    本 provider **不认识** `sk-` 开头的白泽 Key —— 白泽已独立成
+         *    `baizhi` provider（见本文件末尾那条）。2026-11-02 拆站前这里曾是
+         *    「双通道 + `channel` 字段」，那套设计连同 `channel` 一起删除了。
+         *
+         * ⚠️ 只提供 Anthropic Messages（`POST /v1/messages`）：网关的
+         *    `/v1/chat/completions` 与 `/v1/responses` 实测 404、`GET /v1/models`
+         *    返回 405（SPEC §2）。故协议层直接复用 `src/minimax-messages.ts` 的
+         *    SSE 解析与消息序列化（本仓唯一一份 Anthropic Messages 实现）。
+         *
+         * ⚠️ `credits.balance: true` 的依据：平台有 `GET /api/v1/users/wallet`
+         *    （余额、当日额度、额度上限）与 `GET /api/v1/users/subscription`
+         *    （`basic` / `pro` / `ultra` 档位）。
+         * ⚠️ **但这两个接口只认 web 会话 cookie，不认 API Key**（带 Key 请求
+         *    恒 401）⇒ 凭据里的 `session_cookie` **可缺省**：缺省时推理照常、
+         *    余额读取如实返回「未配置会话」。**别把「没 cookie」写成「没有余额
+         *    接口」** —— 那是两件事，前者用户能自己补。
+         *
+         * ⚠️ `credits.dailyCheckin: true` 的依据：`POST /api/v1/users/wallet/checkin`
+         *    带 `captcha_token`（PoW 验证凭证）。PoW 是**纯本地计算**
+         *    （`challenge` → 解 50 个子谜题 → `redeem`），实测约 0.12s，
+         *    不拉起浏览器、也不吃第三方 captcha 配额 ⇒ **不登记**
+         *    `autoCheckinExcluded`（与 zcode 的阿里云 captcha 不同源）。
+         */
+        id: 'monkeycode',
+        label: 'MonkeyCode',
+        displayName: 'MonkeyCode',
+        logoClass: 'monkeycode',
+        credits: { balance: true, dailyCheckin: true },
+        /**
+         * ⚠️ **rateLimit 省略（= true）**：适配器**确实会写** `modelRateLimits`
+         *    （`src/monkeycode-adapter.ts` 的 `markLimited`：429 冷却 1 小时、
+         *    额度耗尽对齐**次 UTC+8 零点**，`nextUtc8DayStartMs`）⇒ 账号卡片上的
+         *    「重测 / 重置」两个按钮都该保留。与 modelscope 的 `rateLimit: false`
+         *    （用户取舍关闭入口）**不同源**，不要照抄成 false。
+         *
+         * ⚠️ 2026-11-02 三审 F🟡-3 更正：此处原写「接线层注入了 `markLimited`」，
+         *    **不准确** —— `MonkeycodeAdapterOptions` 根本没有这个字段，适配器只认
+         *    `accountPool` 并直接调 `pool.updateModelRateLimit`（`src/index.ts:4458`）。
+         *    baizhi 那个 `markLimited?` 只是**单测注入通道**，生产同样走 `accountPool`
+         *    回退。⇒ 不要照 baizhi 的样子给 monkeycode 加一个 `markLimited` 再注入，
+         *    那会变成「同一语义两套判据」。
+         *
+         * ⚠️ 不登记 `accountTest`：探活要真发一次补全请求（会消耗额度）。
+         * ⚠️ 不登记 `creditPackages` / `permanentLock` / `usesExpiryWindow`：
+         *    平台只下发一个总余额读数，**没有**资源包/到期分桶信息 —— 登记了
+         *    会让卡片 hover 显示我们编造的明细。
+         * ⚠️ 不登记 `subscriptionQuota`：它的语义是 Cline 那种「5 小时 / 周 / 月」
+         *    多窗口配额；MonkeyCode 的档位（basic/pro/ultra）是**每日总额度**，
+         *    形状不同，硬套会渲染成错误的窗口数。档位改由余额读数的副标题体现。
+         * ⚠️ 不登记 `settingsNamespace`：它不在老契约（≤0.1.6）的 namespace 清单里。
+         */
+        channel: true,
+    },
+    {
+        /**
+         * MonkeyCode 国际站（`monkeycode-ai.net`，2026-11-02）。
+         *
+         * ⚠️ 与国内站是**独立部署**（2026-11-02 实测）：国内 cookie 打国际站回 401、
+         *    两站的账号池与网关凭据互不通用 ⇒ **必须两个 provider id**。实现完全
+         *    共用（`MonkeycodeAuth` / `MonkeycodeAdapter` / `monkeycode-credits`），
+         *    只在 `product` 上分叉 —— `MONKEYCODE_PRODUCTS` 是唯一真相源。
+         *
+         * ⚠️ 除 id / label / displayName 外，**所有能力标记与国内站逐项一致**：
+         *    积分端点（wallet / checkin）、签到（PoW 50 题）、推理（Anthropic
+         *    Messages + `X-OhMyAgent-Signature`）是同一套代码。
+         * ⚠️ 两站必须**各自一行**：`provider-runtime-wiring.spec.ts` 与续期 /
+         *    积分 / 探测三条链路都按 provider id 取实例（与 minimaxintl 同型）。
+         */
+        id: 'monkeycodeintl',
+        label: 'MonkeyCode 国际站',
+        displayName: 'MonkeyCode 国际站',
+        logoClass: 'monkeycode',
+        credits: { balance: true, dailyCheckin: true },
+        channel: true,
+    },
+    {
+        /**
+         * 百智云（`ai-models.app.baizhi.cloud`，2026-11-02）。
+         *
+         * ⚠️ 与 MonkeyCode 两站是**不同产品线**，只是共用 Anthropic Messages 协议：
+         *    · 认证是 `x-api-key: sk-…`（**不**用 web cookie、**不**签 HMAC）；
+         *    · 模型网关按量付费（`/v1/messages` 的 usage 直接结算），网关本身没有积分接口；
+         *    · **但主站控制台** `baizhi.cloud` 有完整积分体系（钱包 / 每日临时积分），见下。
+         *
+         * ⚠️ **刻意不登记**下面这些格（登记了都是「点了必然失败」的假入口）：
+         *    · `creditPackages` / `permanentLock` / `usesExpiryWindow` —— 无分桶余额；
+         *    · `subscriptionQuota` —— 无配额窗口概念。
+         *
+         * 📌 2026-11-02 三审 F🟡-2 更正（原文自相矛盾）：本段原写
+         *    「`credits` 刻意不登记 —— 三家格全无接口」，与下面 `credits:` 字段
+         *    （`balance: true`）以及「二版更正」整段**正面冲突**。真相是
+         *    **balance 已接**（主站控制台 × 钱包接口）；`dailyCheckin` 于
+         *    2026-11-03 补全 Cap 验证码后也已接（见下）；`onboardingTasks` 确实不登记。
+         *    原文还说「聚合**不进** `AGGREGATE_CHANNELS`」—— 也已过期：
+         *    `AGGREGATE_CHANNELS`（`aggregate-adapter.ts`）与本表
+         *    `WIRED_EXPIRY_PROVIDERS` 均已含 `'baizhi'`。
+         *
+         * ⚠️ **rateLimit 省略（= true）**：`src/baizhi-adapter.ts` **确实会写**
+         *    `modelRateLimits`（429 冷却 / 402 额度耗尽对齐 UTC+8 次日零点），
+         *    ⇒ 账号卡片的「重测 / 重置」两个按钮都该保留。
+         *    ⚠️ 四审自查：本处原写「接线层注入了 `markLimited`」—— **生产不注入**，
+         *    适配器自己回退到 `accountPool.updateModelRateLimit`（注入只是单测通道）。
+         *    不要照抄 modelscope / magicrew 的 `rateLimit: false`。
+         *
+         * ⚠️ 不登记 `accountTest`：探活要真发一次补全请求（会消耗真实额度）。
+         */
+        id: 'baizhi',
+        label: '百智云',
+        displayName: '百智云',
+        logoClass: 'baizhi',
+        // ⚠️ `credits` 是 `ProviderDescriptor` 的必填字段（省略会直接类型错）。
+        //    2026-11-02 **二版更正**：百智云确实有积分，但不在模型网关 ——
+        //    `ai-models.app.baizhi.cloud` 除了 `/v1/models` / `/v1/messages` 全 404
+        //    （那条实测没错），积分在**主站控制台** `baizhi.cloud`：
+        //    `GET /api/v1/user/wallet/balance` →
+        //    `{available_credit_cents:23505, temporary_credit_cents:9821,
+        //      permanent_credit_cents:13684, frozen_credit_cents:0}`（单位 1/100 积分，
+        //    与用户控制台截图 235.05 / 98.21 / 136.84 逐位吻合）。
+        //    ⚠️ 控制台接口只认**网页登录态 cookie**；`x-api-key` 打过去 401
+        //    ⇒ 只填了 `sk-` 的账号能发消息但查不到积分（降级成可行动提示，不报错）。
+        //    ⚠️ `dailyCheckin: true`（2026-11-03 真机取证）：签到入口就是控制台
+        //    顶栏「每日领积分 +100」按钮；领取要过 Cap 验证码，但那是**纯本地
+        //    PoW**（`challenge → 解 50 题 → redeem`，与 MonkeyCode 同一套协议），
+        //    实测完整跑通、到账 100 积分 ⇒ 不再是「做不成一键签到」。
+        credits: { balance: true, dailyCheckin: true },
+        // ⚠️ `channel: true`（**不是** false）：它真的持有账号与凭据、是一个普通渠道
+        //    —— `false` 只留给 `aggregate`（聚合层不持有账号）。`AGGREGATE_CHANNELS`
+        //    是按 id 显式列出的另一张表，两者不是一回事。
+        channel: true,
+    },
+    {
+        // 豆包（Doubao，字节跳动，2026-10-29 接入签到结构）。
+        // ⚠️ 位置要求：排在 magicrew **之前** —— magicrew 有「倒数第二」的显式守卫
+        //   （用户明确指定它紧邻 aggregate），新渠道插在它前面才不破那条断言。
+        id: 'doubao',
+        label: '豆包 (字节)',
+        displayName: '豆包 (字节)',
+        logoClass: 'doubao',
+        // ⚠️ `dailyCheckin: true`（2026-11-03 **真机实测接通**）：`POST /alice/ug/campaign/landing/checkin`
+        //    返回 `checked_in:true, reward_amount:200, continuous_days:2, idempotent:true`。
+        //    签到带 `a_bogus` 签名（2026-11-25 起在 `node:vm` 沙箱里跑 `bdms` SDK 生成，
+        //    不依赖浏览器），实现在 `src/doubao-signin.ts` 的 `claimDoubaoDailyViaHttp`。
+        // ⚠️⚠️ **`balance: true` 的语义是「本渠道进 credits 表」，不是「上游有余额」**
+        //   （2026-11-13 审计返工，PR #29 初版把两件事混成一件）：
+        //   这张表同时服务 `credits.claimAll`（签到）与 `credits.balances`（余额），
+        //   而 `credits-runtime-parity.spec.ts` 有两条硬不变式把「表里有哪些渠道」
+        //   绑在 `credits.balance === true` 上（`Object.keys(table) === 余额能力集`）。
+        //   豆包的**签到**必须走这张表（`claimDoubaoDailyCheckin`），故这里必须是 `true`。
+        //   余额那一条走 `src/doubao-credits.ts` 的 `fetchDoubaoBalanceDetailed`：
+        //   `POST /alice/commerce/sale/subscription/overview/`，零浏览器零签名，
+        //   面板能读到真实额度（`quota_balance_overview`）。
+        credits: { balance: true, dailyCheckin: true },
+        /**
+         * ★★★ **这两格缺一不可**（2026-11-26 双审 P1）。
+         *
+         * ## 为什么必须登记
+         *
+         * `src/doubao-credits.ts` 会给拿不到逐笔到期的包置 `expiryUnknown: true`
+         * —— 但**展示层要看 `windowDays` 才会把子量渲染成「到期未知」**
+         * （`credit-expiry.js:1267` 那条分支）。而 `windowDays` 由后端
+         * `credits.balances` 按 `usesExpiryWindow` 决定是否回填（`jet-hub-rpc.ts:10741`）。
+         *
+         * 缺这两格的实际后果（正向审计实测）：`splitCreditsByExpiry` 返回 `null`
+         * ⇒ `showPackageList = false` ⇒ **面板只剩「积分 4003」，连 hover 的资源包都不挂**
+         * ⇒ `expiryUnknown` 这个标记**一次都不会出现在 UI 上**。
+         *
+         * ⇒ 红线「不得把未知说成永久」是满足的（它现在什么都不说），
+         *   但**修复意图（让用户知道「会过期、只是不知道哪天」）完全没达成**。
+         *
+         * ## 为什么是这两格成对
+         *
+         * `permanentLock` 那条派生守卫要求「`usesExpiryWindow` 的家必须有
+         * `creditPackages`（同一份数据）」。缺任一格，另一格就是空转。
+         *
+         * ⚠️ **不开 `permanentLock`**：豆包的积分没有「永久」这一档，
+         *   开了会冒出「锁定永久积分」的 UI。
+         */
+        creditPackages: true,
+        usesExpiryWindow: true,
+        // ⚠️ 刻意**不**写 `autoCheckinExcluded`（2026-11-26 复核）：零浏览器之后签到就是
+        //    一条 POST，进不进自动链应由**面板那格「豆包自动签到」**（`doubaoCheckinEnabled()`）
+        //    回答 —— 省略 = `false` ⇒ 默认参与、开关默认勾上，与其余渠道一致；
+        //    用户想要「只在手点时签」就把那格开关关掉（显式 doc 字段优先于默认）。
+        //    别在这里补 `true`：那会把面板开关的默认值改成关，等于替用户做了决定。
+        // ⚠️ `rateLimit: false` 必须显式写：本渠道当前没有适配器、不写
+        //    `modelRateLimits`、也不在 `probeById` 里 ⇒ 「重测 / 重置」点下去恒惰性
+        //   （与 magicrew / accio 旧格同因）。将来接推理链路时再翻正。
+        rateLimit: false,
+        // ⚠️ 不登记 accountTest / creditPackages / permanentLock / usesExpiryWindow
+        //    —— 全部省略 = false，与「上游未实测、不编造数据」的口径一致。
+        //
+        // ⚠️ 2026-11-28：豆包已接通模型目录/适配器、推理、余额（含真实 end_time 到期日）
+        //    以及聚合路由与临期折算，翻为 `channel: true`（仅因浏览器 Cookie 凭据无
+        //    `XxxAuth` 服务与 refresh 端点而在 `AUTH_EXEMPT` 中登记豁免）。
+        channel: true,
+    },
+    {
+        /**
+         * AgnesCode 国内站（`agnescode`，2026-11-19）。
+         *
+         * ⚠️ 这家**不是** `api.agnes-ai.cn` 那个 OpenAI 兼容的 API 产品：
+         * 凭据是桌面客户端 `AgnesCode` 的本机会话（`%APPDATA%\AgnesCode` 的
+         * `code-auth-session.cn.v1`，Chromium os_crypt + DPAPI），推理打的是
+         * 会话里下发的 `bffPublicBaseUrl`（`api-agnes-code.agnes-ai.cn/v1`）。
+         * 因此它没有 API Key 可粘贴 —— 账号入口是「导入本机登录态」。
+         *
+         * ⚠️ 与 `monkeycode` / `monkeycodeintl` 同纪律：两站是**独立账号体系**，
+         * 模型目录按 provider 缓存 ⇒ 必须两个 id。实现完全共用
+         * （`AgnescodeAuth` / `AgnescodeAdapter`），只在 `product` 上分叉。
+         *
+         * ⚠️ **声明位置**：必须插在 `marvis` **之前**。
+         *    末尾三家的相邻关系是硬断言（`provider-registry.spec.ts`）：
+         *    `marvis` 紧邻 `magicrew`（差 1）、`magicrew` 紧邻 `magicrewintl`（差 1）、
+         *    `magicrewintl` 紧邻 `aggregate`（差 1）—— 插在任何一家之间都会把它们
+         *    各自的相邻断言挤坏。**新增 provider 一律插在 `marvis` 之前。**
+         *
+         * ⚠️ `credits.dailyCheckin` **不登记**：AgnesCode 没有签到接口（未取证到，
+         * 与 WorkBuddy 国际版「后端无签到」那次同型判据：没探到就不假装有）。
+         * ⚠️ `creditPackages` **不登记**：余额端点只给「限时 / 永久」两个标量桶，
+         * 没有逐包的到期日期 —— 登记会让卡片 hover 出现我们编的明细
+         * （与 monkeycode 拒绝 `creditPackages` 的理由逐字相同）。
+         * ⚠️ `permanentLock` / `usesExpiryWindow` **不登记**：那两个能力断言的本家
+         * 语义（按包分桶 + `splitBuddyCreditsByExpiry`）在这家并不存在。
+         * ⚠️ `rateLimit` **省略（= true）**：适配器确实会写 `modelRateLimits`
+         * （429 冷却），且 `probeById` 里有本家探针（拉一次目录，不消耗额度）。
+         */
+        id: 'agnescode',
+        label: 'AgnesCode',
+        displayName: 'AgnesCode',
+        logoClass: 'agnescode',
+        credits: { balance: true, dailyCheckin: false },
+        channel: true,
+    },
+    {
+        /**
+         * AgnesCode 国际版（`agnescodeintl`）。
+         *
+         * ⚠️ 与国内站**独立账号体系**（不同的 host 族与不同的桌面构建），
+         * 故必须是另一个 id。能力标记与国内站逐项一致 —— 两站共用一个
+         * `AgnescodeProduct` 形状与同一套实现，没有理由在能力上分叉。
+         */
+        id: 'agnescodeintl',
+        label: 'AgnesCode (国际版)',
+        displayName: 'AgnesCode (国际版)',
+        // ⚠️ 与国内站共用同一份图标资产（同一个产品的两套部署）。
+        logoClass: 'agnescode',
+        credits: { balance: true, dailyCheckin: false },
+        channel: true,
+    },
+    {
+        id: 'today',
+        label: 'Today (国内版)',
+        displayName: 'Today (国内版)',
+        logoClass: 'today',
+        credits: { balance: true, dailyCheckin: false },
+        creditPackages: true,
+        usesExpiryWindow: true,
+        channel: true,
+    },
+    {
+        id: 'todayintl',
+        label: 'Today (国际版)',
+        displayName: 'Today (国际版)',
+        logoClass: 'today',
+        credits: { balance: true, dailyCheckin: false },
+        creditPackages: true,
+        usesExpiryWindow: true,
+        channel: true,
+    },
+    {
+        /**
+         * QuWork（`quwork.cn`，2026-12-08 接入）。
+         *
+         * QuWork 是**基于 DeepSeek Harness 的 AI 工作台**，同时提供一个标准
+         * OpenAI 兼容模型网关（`https://llm.quwork.cn/v1`）⇒ 本插件把它当作
+         * 普通渠道接入：网页登录一次拿到 `llm_token`，之后模型调用与账号池
+         * 与其他 provider 完全同构。
+         *
+         * ## 能力登记依据（2026-12-08 真机）
+         *
+         * - `balance: true`：`GET https://llm.rrzu.com/api/user/self` 实测 200，
+         *   `data.points_entitlement = { total_points: "107.58",
+         *   limited_points: "0.00", permanent_points: "107.58" }`。
+         * - `dailyCheckin: false`：QuWork 有每日签到端点，但本次 PR 只做渠道
+         *   接入（模型 + 账号 + 积分展示），签到不在范围内 —— 显式 `false`
+         *   表示「本次没接」，而不是「忘了登记」。
+         * - `creditPackages: true`：余额确实是多个命名桶（永久 / 限时 / 订阅），
+         *   卡片 hover 应能看到明细；没有到期时刻的桶标 `expiryUnknown`，不编日期。
+         * - `rateLimit` 省略（= true）：适配器会写模型级限流标记（429/402），
+         *   限流按钮必须有。
+         * - `accountTest` 省略：探活要真发一次推理，消耗真实积分。
+         * - `permanentLock` / `usesExpiryWindow` 省略：上游只给聚合标量、
+         *   没有逐包到期时间，两档都以「包带到期时间」为前提。
+         *
+         * ⚠️ **声明序必须在 marvis 之前**：`provider-registry.spec.ts` 锁了
+         *    「marvis / magicrew / magicrewintl 紧邻 aggregate 之前」的声明序。
+         */
+        id: 'qurwork',
+        label: 'QuWork',
+        displayName: 'QuWork',
+        logoClass: 'qurwork',
+        credits: { balance: true, dailyCheckin: false },
+        creditPackages: true,
+        channel: true,
+    },
+    {
+        // 腾讯 Marvis（2026-11-09 接入）。
+        //
+        // ## 为什么只有一条模型
+        // 上游**没有模型目录端点**（累计试过 10 条候选路径，全 404 / 400），模型列表
+        // 只能静态兜底。2026-11-14 用户裁定：只显示一条，**上行槽位切到
+        // `deepseek-v4-pro-external`**（此前是 `main-auto`，展示名仍是 `DeepSeek V4.1 Flash`）。
+        // 两者真实下行**同一个**模型 `deepseek-v4-1-flash-261017`（响应体 `model` 可证，
+        // 2026-11-14 探针 2/2 稳定）；`hy3-*` / `claude-*` / `gpt-5.4` / `hunyuan-*`
+        // 本账号无授权（400 无效模型 id）或不在用户选择范围内 ⇒ **目录只列一条**。
+        // ⚠️ 真实模型 id（`deepseek-v4-1-flash-261017`）**不能直传**：上游回
+        //    `400 {"code":4130001,"msg":"客户端AI业务错误: 无效模型id"}`，
+        //    只有槽位名可作 `model` 上行 —— 归一逻辑见 `normalizeMarvisModelId`。
+        //
+        // ## 能力登记的依据
+        // · `balance: true`：`POST /v3/marvis_get_wallet` 实测 200，
+        //   `{total_tokens:"10000000", used_tokens:"0", frozen_tokens:"0", …}`
+        //   （**字符串数字**，且**没有任何日期字段** ⇒ 包里只能标 `expiryUnknown`）。
+        // · 省略 `dailyCheckin`：**没有**签到端点。省略的语义就是「后端无可调用
+        //   端点」，与「忘了写」不同 —— 一键签到会把它记成 inactive 而不是 failed。
+        // · 省略 `creditPackages`：余额是单一口袋 + 可选「冻结中」子量，没有任何
+        //   到期批次 ⇒ 名单型展示只会凭空造日期。
+        // · 省略 `rateLimit`（= true）：请求级换号**真的**会写 `modelRateLimits`
+        //   （429 / 额度耗尽 / 风控三条都调 `markLimited`）⇒ 限流按钮必须有。
+        // · 省略 `accountTest`：探活要真发一次推理（消耗真实 token 配额）。
+        // · 省略 `permanentLock` / `usesExpiryWindow`：上游不给任何到期时间，
+        //   两者都以「包带到期时间」为前提。
+        id: 'marvis',
+        label: '腾讯 Marvis',
+        displayName: '腾讯 Marvis',
+        logoClass: 'marvis',
+        credits: { balance: true },
+        // ⚠️ 必须 `llm-<id>`（老契约 DSH ≤0.1.6 的 namespace）。
+        settingsNamespace: 'llm-marvis',
+        // ⚠️ `channel: true`：它持有账号与凭据，是普通渠道；`false` 只留给 `aggregate`。
+        channel: true,
+    },
+    {
+        // Magicrew（超级麦吉国内站，2026-10-29 接入）。
+        // ⚠️ 位置要求（用户明确）：**排在 aggregate 之前 = 倒数第二**。
+        //    守因为未自定义 `providerOrder` 时，左栏完全按本表的**声明序**渲染
+        //    （`sortOpenProvidersByOrder` 对空序是恒等函数），排在 aggregate 之后
+        //    会让它在左栏落到聚合下面。守卫见 `provider-registry.spec.ts` 的
+        //    「★ magicrew 的声明序在 aggregate 之前（= 倒数第二）」那条（还锁了 `ia - im === 1`）。
+        id: 'magicrew',
+        label: '超级麦吉',
+        displayName: '超级麦吉',
+        logoClass: 'magicrew',
+        // 余额来自 `quota/points/total`。
+        // ⚠️ 2026-11-01 用户要求：补上**签到**（`POST /api/v1/login-gift`）与
+        //    **新人奖励**（`onboarding/tasks`）。原先这里写「刻意不接，会消耗真实积分」
+        //    是**误判** —— `login-gift` 是发放登录积分，不消耗东西。
+        credits: { balance: true, dailyCheckin: true, onboardingTasks: true },
+        /**
+         * ⚠️ `creditPackages: true`（2026-10-29，I3）：本家余额**确实**由多个包构成、
+         * 且批次带 `deductionEndTime` ⇒ 账号卡片 hover 该列包。
+         * `fetchMagicrewBalance` 会**合成一个「永久积分」包**让 `sum(remaining) === total`
+         *（上游的 `expiring_quota_details` 只覆盖**带到期时间的批次**：国内实测
+         *  total 2661 / 批次和 1661 / 残差 1000，国际 347 / 247 / 100 ——
+         *  残差就是上游不给到期时间的永久积分，取证见 `magicrew-credits.ts`）。
+         * 否则 hover 会显示「只列 1661、合计 2661」让用户以为丢了积分。
+         *
+         * ⚠️⚠️ **字段本身原先漏了**（2026-11-01 三审实测发现）：上面这段注释从
+         * 2026-10-29 起就写着「已登记 `creditPackages: true`」，但**字段根本不存在**
+         * ⇒ `supportsCreditPackageList('magicrew')` 恒 false ⇒ 国内站账号卡片 hover
+         * **看不到**资源包明细（国际站因为登记了所以看得到 —— 两站此前不同构）。
+         * 「注释说已登记、实现里没有」比单纯漏登记更难查：读注释的人以为已经有了。
+         */
+        creditPackages: true,
+        /**
+         * ✅ `usesExpiryWindow: true` + `permanentLock: true`（2026-11-01 用户要求）。
+         *
+         * ## 为什么现在**能**登记（原先两条拒绝理由都已被取证推翻）
+         *
+         * · 旧理由「本家不走 `splitBuddyCreditsByExpiry`，登记了会让锁定路径读到
+         *   错误的 `windowDays`」—— 现在是**真的走**：两站都接 `BuddyBalanceSelector`
+         *  （泛型化，非 buddy product **必填** `fetchBalance`），而
+         *   `fetchMagicrewBalance` 返回的正是它要的 `CreditBalance`，判据
+         *  （`packages[].deductionEndTime` 距今天数）与 buddy 系**逐格一致**
+         *   ⇒ 窗口天数对它同样成立。原先「用自己的 `packages`」只是**没接线**，不是不适用。
+         * · 旧理由「本家没有锁定永久积分这个能力」—— 已实测**证伪**：上游确实存在
+         *   「没有到期时间」的积分（见 `creditPackages` 那段的两站残差 1000 / 100），
+         *   而锁定要保护的正是它。
+         *
+         * ## 三档在两站怎么落地
+         *
+         * | 桶 | 判据 | 前端 |
+         * |---|---|---|
+         * | 永久 | **没有** `deductionEndTime`（合成的「永久积分」包） | 绿（`permanent`） |
+         * | 长期 | 有到期时间，且距扣费截止 **≥ 窗口**（默认 15 天） | 黄（`longTerm`） |
+         * | 临期 | 有到期时间，且距扣费截止 **< 窗口** | 红 + 倒计时（`expiring`） |
+         *
+         * ⚠️ 后端只分**两桶**（`splitBuddyCreditsByExpiry` 的 expiring / permanent，
+         *    longTerm 被并进 permanent），三档是**前端**用同一份 `packages` 再拆的
+         *    —— 与 buddy 系完全同构。故 `windowDays` 必须由 `credits.balances` 与
+         *    `credits.permanentLock` **两个 RPC 都回传**（缺一个 ⇒ 该行静默不渲染）。
+         * ⚠️ 两个 id **各自登记**：白名单 `PERMANENT_LOCK_PROVIDERS` 由本表派生，
+         *    漏一个的症状是「那一站的按钮不渲染、`credits.permanentLock` 直接 bad-request」。
+         */
+        usesExpiryWindow: true,
+        permanentLock: true,
+        // ⚠️⚠️ **`rateLimit: false` 必须显式写**（2026-10-29 最终审查 I1）：本家
+        //    **零 `updateModelRateLimit` 写点**、也不在 `probeById` 里 ⇒「重测 / 重置」
+        //    两个按钮点下去是**零请求、零清除**（`account.retest` 走 `adapterForProbe`
+        //    会抛「magicrew 没有探测适配器」）。与 `accio` 那一格逐字同因。
+        //    ⚠️ 原先省略它的理由是「默认关闭会让老用户失去按钮」—— 那条**对全新
+        //    provider 不成立**（无存量用户、无功能回退可言，见 providers-accio 笔记）。
+        rateLimit: false,
+        // ⚠️ 2026-11-01 用户要求补上签到与新人奖励 ⇒ 现在**两个能力都登记**
+        //   （原先这两格都缺，注释写的是「刻意不接 / 本轮不做」）：
+        //   · `dailyCheckin` —— `POST /api/v1/login-gift`（**请求体存在且为空串**、幂等、
+        //     国内 +200/天）。原先记的理由「会消耗真实积分」是**误判**：该端点是**发放**
+        //     登录积分，不消耗任何东西（见 `provider-credits.ts` 的 magicrew 段注释）。
+        //   · `onboardingTasks` —— 8 项新手引导任务，每号一辈子一次；
+        //     第 8 项 `first_ai_work` 不支持手动完成（服务端 9303），原语归 `manualRequired`
+        //     （**不是** `skipped` —— 那个语义是「此前已完成」）。
+        //     ⚠️⚠️ **刻意不写总分**：参考实现 `magpie-magicrew-auth/README.md:179` 的标题
+        //     写「8 项，合计 500 积分」，而**同一页的逐项表相加只有 450**（100 + 7×50）
+        //     —— 两个数字自相矛盾，无法判定哪个对。
+        //     ⇒ 本仓一律以**上游 `tasks[].points` 现场累加**为准（见
+        //     `magicrew-checkin.ts` 的 `fetchMagicrewOnboardingStatus`），
+        //     任何注释与用户文案都不得写死金额。
+        //   上面 `credits` 字段的 `balance: true` 保持不变。
+        channel: true,
+    },
+    {
+        /**
+         * **MagiCrew 国际站**（`magicrewintl`，2026-11-01 用户要求）。
+         *
+         * ⚠️⚠️ **为什么是独立 provider 而不是 magicrew 的站点参数**
+         *    （判据与 `minimaxintl` / `autoclawintl` 完全同款）：
+         *
+         * | 判据 | 国内（超级麦吉） | 国际（MagiCrew） |
+         * |---|---|---|
+         * | 网页 | `www.letsmagic.cn` | `www.magicrew.ai` |
+         * | API host | `i-magic-service.letsmagic.cn` | `magic-service.magicrew.ai` |
+         * | 登录体系 | 手机号 / 短信验证码 | 邮箱 / OAuth |
+         * | 每日签到 | +200 / 天 | **+50 / 天** |
+         * | 强制 org | 否 | **是**（业务 API 缺了回 `code 2182`） |
+         *
+         *    两站是同一个 Go 服务的两个**数据面**，账号体系物理隔离（凭据前缀
+         *    `MAGICREW_*` / `MAGICREWINTL_*` 也不同）⇒ 合并成一个 provider 会让
+         *    选号器与余额按错误的 host 取数。
+         *
+         * ⚠️ **实现零复制**：`MagicrewAuth` / `MagicrewService` / 目录 / 积分 / 签到 /
+         *    新人奖励全部复用国内版那一套，只有 `MAGICREW_INTL` 常量不同
+         *    （与 `autoclawintl` 同纪律：复制会让同类缺陷修两遍）。
+         *
+         * ⚠️⚠️ **国际站新人奖励预期拿不到**：该站 `GET /onboarding/tasks` 恒返回
+         *    `{participant_type: null, tasks: []}` —— 是「账号没被登记进引导计划」，
+         *    **不是**「已领完」⇒ UI 会显示「无新人任务」（如实，不是失败）。
+         *    代码照样登记，因为「万一登记了就能领」。
+         */
+        id: 'magicrewintl',
+        label: 'MagiCrew (国际版)',
+        displayName: 'MagiCrew (国际版)',
+        // ⚠️ 与国内版共用同一份图标资产（同一个 Go 服务、同一个品牌的两个站点）。
+        logoClass: 'magicrew',
+        credits: { balance: true, dailyCheckin: true, onboardingTasks: true },
+        /**
+         * ⚠️ `creditPackages: true` 必须与国内版同格：两站共用同一份
+         *    `magicrew-credits.ts`，`fetchMagicrewBalance` 同样会合成「永久积分」包
+         *    （国际站实测 total 347 / 批次和 247 / 残差 100）。
+         *    漏了它 ⇒ 国际站账号卡片 hover 看不到资源包明细（与 `autoclawintl`
+         *    2026-10-20 那次用户报障同型）。
+         * ⚠️ `usesExpiryWindow` / `permanentLock` **与国内版同格登记**（2026-11-01
+         *    用户要求）：两站共用同一个余额原语与同一个选号器类，判据逐格一致；
+         *    「为什么原先两条拒绝理由已被推翻」见国内版那一段的长注释，不重复。
+         *    ⚠️ 两站**必须各写一行**（不能靠国内版继承）：`PERMANENT_LOCK_PROVIDERS`
+         *    是 `PROVIDER_REGISTRY.filter(permanentLock === true)` 派生的 ⇒
+         *    漏一站的症状是「那一站按钮不渲染 + `credits.permanentLock` bad-request」。
+         */
+        creditPackages: true,
+        usesExpiryWindow: true,
+        permanentLock: true,
+        // ⚠️ 同国内版：本家零 `updateModelRateLimit` 写点、不在 `probeById` 里。
+        rateLimit: false,
+        channel: true,
     },
     {
         id: 'aggregate',
@@ -873,8 +1404,8 @@ export function creditCapabilitiesOf() {
         out[d.id] = Object.freeze({
             balance: d.credits.balance,
             // ⚠️ `dailyCheckin` 也是**可省略**字段（见 `CreditsCapability` 的注释：
-            //    raccoon 刻意不登记它），故按本函数「缺失即缺失」的规则一并条件拷贝
-            //    —— 这样「raccoon 没有签到端点」这件事在派生表里也是**可见的缺失**，
+            //    cline / workbuddy 刻意不登记它），故按本函数「缺失即缺失」的规则一并
+            //    条件拷贝 —— 这样「该渠道没有签到端点」这件事在派生表里也是**可见的缺失**，
             //    而不是一个与 `false` 无法区分的 `undefined`。
             //    判据侧一律 `=== true`（`supportsDailyCheckin`），故行为不变。
             ...d.credits.dailyCheckin === undefined ? {} : { dailyCheckin: d.credits.dailyCheckin },
@@ -883,5 +1414,52 @@ export function creditCapabilitiesOf() {
         });
     }
     return out;
+}
+/**
+ * **会做「余额到期分档」的渠道**（`id` 全集的唯一真源）。
+ *
+ * ## 为什么需要这张表
+ *
+ * 这些渠道的选号器走 `pickBuddyAccount` / `rankBuddyAccountsByBalance`
+ *（或 Loomy 那份同构实现）：**先按积分到期档位排序，档内才看用户拖拽的顺序**。
+ * 其余渠道（codearts / raccoon / cline / gemini …）是纯池内手动序 ——
+ * 拖拽对它们是**绝对**的优先级。
+ *
+ * 这个差别对用户是**不可见**的，而它正是「拖拽时灵时不灵」这条报障的根源：
+ * 面板文案「按顺序选号」在分档渠道上只是一半真话。
+ * ⇒ 面板据此决定要不要渲染「严格手动顺序」开关，以及要不要补一句说明。
+ *
+ * ## ⚠️ 它必须与真实装配一致
+ *
+ * 来源是 `src/index.ts` 里**每一处** `balance: { kind: 'buddy' | 'loomy' }`
+ * 的 `product`（2026-11-09 逐处清点）。加渠道时**必须同步**，
+ * `tests/unit/strict-manual-order-wiring.spec.ts` 会扫描 `src/index.ts`
+ * 的真实装配做**双向差集**（表多一条 / 少一条都变红），并逐条核对
+ * `isBalanceTieredProvider` —— 漏一家**不会**静默少一个开关。
+ *
+ * ⚠️ **`officeace` 刻意不在表里**：它的分档只发生在**锁定永久积分**时
+ *（`officeace-lock.ts` 的 `permanentLocked() === false` 分支直接走
+ * `resolveUnlocked()`，与手动顺序逐字节同路径）。给它渲染开关会承诺一个
+ * 解锁态下不存在的排序语义。
+ */
+export const BALANCE_TIERED_PROVIDERS = Object.freeze([
+    'buddy',
+    'workbuddy',
+    'lobsterai',
+    'qoder',
+    'qodercn',
+    'trae',
+    'loomy',
+    'minimax',
+    'minimaxintl',
+    'autoclaw',
+    'autoclawintl',
+    'magicrew',
+    'magicrewintl',
+    'astudio',
+]);
+/** 该渠道的选号是否会先按余额到期档位排序（见 {@link BALANCE_TIERED_PROVIDERS}）。 */
+export function isBalanceTieredProvider(provider) {
+    return BALANCE_TIERED_PROVIDERS.includes(provider);
 }
 //# sourceMappingURL=provider-registry.js.map

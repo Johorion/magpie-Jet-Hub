@@ -28,7 +28,8 @@
  *    `resolveCredentialForAccount`（按 id，不检查 enabled），而非
  *    `getAvailableAccount`（自动选择，只认启用账号）。
  */
-import { createUserMessage, LlmError } from '@deepseek-ai/dsh-llm';
+import { createUserMessage } from '@deepseek-ai/dsh-llm';
+import { LlmError } from './llm-error-compat.js';
 import { creditExhaustedResetAtMs, explicitRateResetAtMs, isCreditExhausted, isRateLimited, parseRateLimitError, } from './llm-adapter.js';
 import { runtimeOf } from './provider-runtime.js';
 /** 探测请求的提示语（与 e2e 探针保持一致，最大化可比性）。 */
@@ -115,17 +116,17 @@ function isRateLimitFailure(error) {
  * ⚠️ 判据是 `runtime?.probe === undefined` —— **不能**只看 `runtimeOf(provider)`
  * 是否有值：只注册了 `expiry` 等其它域的 provider **同样不支持重测**。
  */
-export function adapterForProbe(provider, refName, credential, entry) {
+export function adapterForProbe(provider, refName, credential, entry, options) {
     const runtime = runtimeOf(provider);
     if (runtime?.probe === undefined) {
         // ⚠️ 必须抛，不得落回 CodeArtsAdapter：那会用华为云 HMAC 签名去打别家端点，
         //    探测必然失败而限流标记永远清不掉（zcode / gemini 各踩过一次）。
         throw new Error(`${provider} 没有探测适配器（该 provider 不支持重测）`);
     }
-    return runtime.probe.createProbeAdapter(refName, credential, entry);
+    return runtime.probe.createProbeAdapter(refName, credential, entry, options);
 }
 /** 用真实适配器对指定账号的指定模型发一次最小请求。 */
-async function probeWithAdapter(entry, credential, modelId, timeoutMs) {
+async function probeWithAdapter(entry, credential, modelId, timeoutMs, options) {
     const signal = AbortSignal.timeout(timeoutMs);
     // 刻意不传 accountPool / fetchRemoteModels：
     // - 不传 accountPool → 只测这一个账号，且探测本身不写限流标记；
@@ -206,7 +207,7 @@ async function probeWithAdapter(entry, credential, modelId, timeoutMs) {
     // `tests/unit/account-probe-adapter.spec.ts` 的对应用例；
     // 「登记了哪些家、哪些家刻意不登记」由 `index.ts` 的 `probeById` 头注释
     // 与 `PROBE_EXEMPT` 说明，本处不再重复一份易腐的清单。
-    const adapter = adapterForProbe(entry.provider, entry.credentialRef, credential, entry);
+    const adapter = adapterForProbe(entry.provider, entry.credentialRef, credential, entry, options);
     try {
         for await (const _chunk of adapter.stream({
             provider: entry.provider,
@@ -315,7 +316,10 @@ function makeDefaultProbe(pool, timeoutMs) {
         if (credential === undefined) {
             return { modelId, ok: false, message: '无法确认：凭据不可用' };
         }
-        return probeWithAdapter(entry, credential, modelId, timeoutMs);
+        const qoderTrafficGuardEnabled = entry.provider === 'qoder' || entry.provider === 'qodercn'
+            ? pool.qoderTrafficGuardEnabled?.(entry.provider)
+            : undefined;
+        return probeWithAdapter(entry, credential, modelId, timeoutMs, { qoderTrafficGuardEnabled });
     };
 }
 /**
@@ -357,6 +361,17 @@ export async function retestAccount(pool, accountId, deps = {}) {
         if (outcome.resetTimeMs === undefined)
             continue;
         await pool.updateModelRateLimit(accountId, outcome.modelId, outcome.resetTimeMs);
+    }
+    /**
+     * ★ 全部被测模型**都通过** ⇒ 这个账号显然没被封（Gitee issue IKS2MV）：
+     * 清掉账号级封禁标记，否则它会被选号侧永久排除、只能靠用户手动「重置」捞回来。
+     *
+     * ⚠️ 判据是 `tested > 0 && stillLimited.length === 0`：一次都没测（`tested === 0`）
+     * 不能证明任何事；有一个模型仍受限也说明账号还没恢复（封禁是账号级，但
+     * 「仍受限」也可能是限流，两者都该保守处理）。
+     */
+    if (result.tested > 0 && result.stillLimited.length === 0 && typeof pool.clearAccountPolicyBlocked === 'function') {
+        await pool.clearAccountPolicyBlocked(accountId);
     }
     return result;
 }
@@ -449,18 +464,31 @@ export async function testAccount(pool, accountId, modelId, deps = {}) {
  * 重置单个账号：不测试，直接清除该账号的全部限流标记。
  * @returns 清除的标记条数与涉及的账号数（此处恒为 0 或 1）。
  */
+/**
+ * 重置单个账号的限流标记。
+ *
+ * ⚠️ 同时清掉**账号级封禁标记**（Gitee issue IKS2MV）：这是「重置」按钮的语义
+ * ——「我确认这个账号现在是好的，把它的坏状态全清掉」。只清限流而留下封禁，
+ * 会让用户点了重置、面板仍红、选号仍排除它（按钮看起来失灵）。
+ */
 export async function resetAccount(pool, accountId) {
     const cleared = await pool.clearModelRateLimits(accountId);
-    return { clearedCount: cleared, accountCount: cleared > 0 ? 1 : 0 };
+    const policyCleared = typeof pool.clearAccountPolicyBlocked === 'function'
+        ? await pool.clearAccountPolicyBlocked(accountId)
+        : false;
+    return { clearedCount: cleared, accountCount: cleared > 0 || policyCleared ? 1 : 0 };
 }
-/** 重置某 provider 下全部账号（含已停用账号）的限流标记。 */
+/** 重置某 provider 下全部账号（含已停用账号）的限流标记与封禁标记。 */
 export async function resetAllAccounts(pool, provider) {
     const entries = pool.listAccountsByProvider(provider);
     let clearedCount = 0;
     let accountCount = 0;
     for (const entry of entries) {
         const cleared = await pool.clearModelRateLimits(entry.id);
-        if (cleared > 0) {
+        const policyCleared = typeof pool.clearAccountPolicyBlocked === 'function'
+            ? await pool.clearAccountPolicyBlocked(entry.id)
+            : false;
+        if (cleared > 0 || policyCleared) {
             clearedCount += cleared;
             accountCount++;
         }

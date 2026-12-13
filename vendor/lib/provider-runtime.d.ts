@@ -74,7 +74,9 @@ import type { ProviderAccountEntry, RpcBuddyGrowthAccountResult, RpcCreditsBalan
  * |---|---|---|
  * | `accountPool` | **2 处** | ✅ **活的**：`provider-credits.ts` 里 TRAE 的 `claim` 读写设备指纹代次（这是 `claim` 必须收 `entry` 的唯一理由）|
  * | `resolveCredential` | **0 处** | 实现侧目前都自带凭据解析路径（各 auth / 适配器有各自的 `resolveCredential` 选项），未经本字段 |
- * | `warn` | **0 处** | 实现侧改用 `console.warn`（如 `buddy-growth.ts` 的 `user_id` 缺失告警）**绕过了**本出口 |
+ * | `warn` | **2 处** | AutoClaw 的 `claim`（2026-10-27 起：刷新失败 / 轮换落盘失败必须出声）；其余实现仍用 `console.warn` 绕过本出口 |
+ * | `persistCredential` | **1 处** | AutoClaw 的 `claim`（2026-10-27 新增：刷新**轮换**出的 `refresh_token` 必须写回，否则账号续期能力被逐日烧掉）|
+ * | `accountId` | **1 处** | Gemini 的出口代理选择 |
  *
  * ⚠️ **`resolveCredential` / `warn` 零读取是「尚无」而非「无用」**：
  * 两者都是实现侧**本该**走的共享入口（`warn` 尤其 —— 绕过它意味着告警不进宿主
@@ -99,6 +101,28 @@ export interface ProviderCallContext {
      * **不得**猜一个账号去用它的出口（那是把请求发到错误的出口上）。
      */
     readonly accountId?: string;
+    /**
+     * 把**续期/刷新后**的凭据写回 store（2026-10-27 新增，Gitee PR #153 审计 P0）。
+     *
+     * ## 为什么需要它
+     *
+     * `claim` 这类能力内部会做「刷新 token 以制造一次登录事件」（AutoClaw 的活动
+     * 奖励由**登录事件**触发）。而刷新**可能轮换 `refresh_token`**（OAuth 2.1 RTR）
+     * —— 一旦轮换而新值没人接住，旧值立即作废 ⇒ 账号的续期能力被**逐日烧掉**，
+     * 表现为 `RefreshTokenExpiredError` → `refreshable:false` → 要求重登，
+     * 而重登拿到的 token 又会在下一次刷到时被同样烧掉。
+     *
+     * ⚠️ 判据不是我猜的：`src/jet-hub-rpc.ts` 的续期注释明写「续期**会轮换**
+     * refresh_token」，同 provider 的 `autoclaw-auth.ts` 那条腿**会**
+     * `credentials.set` 落盘 ⇒ 同一字段两套口径；而
+     * `docs/agent-notes/providers-autoclaw.md` 把「续期端点是否仍接受这批
+     * refresh_token」登记为**未测**。⇒ 给刷新腿一条正规的落盘出口，
+     * 让它与既有续期腿同源，而不是各自决定要不要存。
+     *
+     * ⚠️ 与 {@link resolveCredential} **同源**：两者都按 ref 名操作，实现方
+     * 与调用方共用同一套 ref 约定（不要自己拼 ref）。
+     */
+    readonly persistCredential?: (refName: string, value: string) => Promise<void>;
 }
 /**
  * 临期折算的**可选上下文**（`ProviderRuntime.expiry.credentialExpiry` 的第二参）。
@@ -466,7 +490,9 @@ export interface ProviderRuntime {
          * 那一个**槽（`stream()` 只调 `identitySlots()`，不读目录，且探测路径本就
          * 不传 `markLimited`）⇒ 由这一个 `entry` 就能投影出来，**无需**池。
          */
-        createProbeAdapter(refName: string, credential: unknown, entry?: ProviderAccountEntry): LlmAdapter;
+        createProbeAdapter(refName: string, credential: unknown, entry?: ProviderAccountEntry, options?: {
+            qoderTrafficGuardEnabled?: boolean;
+        }): LlmAdapter;
     };
 }
 /** 一个 provider 的积分能力实现（见 {@link ProviderRuntime.credits}）。 */
@@ -625,9 +651,21 @@ export interface ProviderCredits {
      * - **永不抛**：失败不得影响签到结果（本仓库有两轮「登录成功却因记账失败被报成
      *   失败」的事故史）。
      *
-     * ⚠️ 只有 trae 注入；其余 provider 不传 ⇒ 行为逐字不变。
+     * ⚠️ 只有 trae / workbuddy 注入；其余 provider 不传 ⇒ 行为逐字不变。
+     *
+     * ## ⚠️⚠️ 第四参 `outcome` 是**必须**的（PR #87 对抗审计 P1-1/P1-2）
+     *
+     * 收尾钩子的副作用**不是无条件的**：workbuddy 国际版的「活跃上报 + 网页会话」
+     * 会在**用户账号里留下真实会话**（标题 `Hi`）。原实现签名里没有 `outcome`，
+     * 于是 `provider-credits.ts` 只能写成 `(credential) => keep…(credential)` ——
+     * 四种结局（`claimed` / `already-claimed` / `inactive` / `failed`）**行为逐字
+     * 相同**，领取失败也照发。而 `inactive` 恰恰**不计** `coversToday`
+     * （`auto-checkin.ts`），于是「活动未开」的日子两个时段都会重跑 ⇒
+     * **可见副作用翻倍**（30 天 60 个会话）。
+     * ⇒ 副作用实现必须能看到 `outcome` 再决定做不做（workbuddy 只在
+     * `claimed` / `already-claimed` 上做）。
      */
-    afterClaimNote?(credential: unknown, entry: ProviderAccountEntry, call: ProviderCallContext): Promise<string | undefined>;
+    afterClaimNote?(credential: unknown, entry: ProviderAccountEntry, call: ProviderCallContext, outcome: ClaimOutcome): Promise<string | undefined>;
 }
 /**
  * 成长中心任务的**两个独立时间闸门**（见 {@link ProviderCredits.afterClaim}）。
@@ -699,9 +737,28 @@ export interface ProviderBalanceDetail {
     extra?: RpcCreditsBalanceExtra;
 }
 /**
+ * **一个 runtime 的归属 fiber**（结构化只读投影，刻意不 import cordis 类型）。
+ *
+ * 本模块的模块头写着「只 import 纯数据与类型」⇒ 这里用结构化投影而不是
+ * `import type { Fiber }`：cordis 的 `Fiber` 在 `uid` / `state` 之外还带一整套
+ * 生命周期实现，本模块**一个都不该碰**，只想知道「它还在不在」。
+ * 巧合的是 `ctx.fiber` 天然满足本形状（`uid: number | null`、`state: FiberState`）。
+ *
+ * ⚠️ 比较归属**必须用对象引用**，不要用 `uid` 数值：`Fiber.uid` 只在
+ * **一个 registry 内**唯一（`parent.registry.counter`），两个独立根 Context
+ * 会有重号；且 `dispose()` 之后 `uid` 被置 `null`，数值比较会把「两个已销毁的
+ * fiber」判成同一个。
+ */
+export interface ProviderRuntimeOwner {
+    /** cordis `Fiber.uid`：`null` 表示**已 dispose**。 */
+    readonly uid: number | null;
+    /** cordis `FiberState`：见 {@link isOwnerGone} 的判定表。 */
+    readonly state: number;
+}
+/**
  * 注册一个 provider 的能力实现。
  *
- * ## ⚠️ 重复注册**不抛错** —— 保留现有 + 跳过本次
+ * ## ⚠️ 重复注册**不抛错**
  *
  * 初稿写的是「重复注册抛错」，那是**错的**（本 Task 起草时实测纠正）：
  * 本仓库已有**实测的 fiber 重启竞态事故**（见 `src/llm-register-compat.ts` 的模块头）——
@@ -710,28 +767,46 @@ export interface ProviderBalanceDetail {
  * 那时**抛错会让整个插件加载失败**（`plugin tree failed to load`），
  * 而这恰恰是 `llm-register-compat.ts` 记录过的同型事故。
  *
- * ⇒ 采用与 `llm-register-compat.ts` **同一个**语义（`isDuplicateRegistrationError`
- * 分支）：**保留现有条目、跳过本次注册**。理由是重启场景下「已存在的那条」
- * 是**上一轮同一个插件的注册**（同一代码），路由同样指向等价实现 ⇒ 语义等价。
+ * ## 语义（`owner` 决定「保留谁」）
  *
- * ⚠️ **这不等于静默覆盖**：保留的是**先注册者**（不会被后来者替换），
- * 故「先注册者静默失效」这个初稿担心的情形**不会发生**。
+ * | 情形 | 结果 | 理由 |
+ * |---|---|---|
+ * | 同一归属重复注册（含两次都不带归属） | 保留先注册者、返 `false` | `llm-register-compat` 的既有约定 |
+ * | **不同归属**重复注册 | **接管**、返 `true` | 只有**最新**那个 fiber 的实例活着（见 `runtimes` 的注释） |
+ *
+ * ⚠️ **不同归属时接管不是「静默覆盖」**：被接管的一方是**已/正在卸载的 fiber**，
+ * 它注册的实例读的是死 ctx，留着才是错的。且接管后旧 fiber 的
+ * `releaseProviderRuntimes` 因归属不匹配而**不会**删掉新条目。
+ *
  * ⚠️ 也**不是吞错误**：非重复类的失败（如 descriptor 缺字段）照常抛。
  *
- * ⚠️ **返回值必须被调用方判**：`false` 在**生产**里是 fiber 重启竞态的正常现象
- *（应记 info，不是 error）；在**测试**里它更可能是「用例写错了」——
- * 故 `tests/helpers/rpc-refresh.ts` 之类若复用本函数，应把 false 当失败抛。
- *
- * @returns `true` = 本次真的注册了；`false` = 已存在、跳过了本次
- *   （调用方据此记日志，而不是靠猜）。
+ * @param owner 注册它的 fiber（生产由 `src/index.ts` 传 `ctx.fiber`）。
+ *   省略 = 「不声明归属」，供不关心生命周期的单测使用。
+ * @returns `true` = 本次真的写入了表（新注册或接管）；`false` = 同一归属已存在、跳过
  */
-export declare function registerProviderRuntime(runtime: ProviderRuntime): boolean;
-/** 按 id 取（未注册返回 `undefined`，由调用方决定报错措辞）。 */
+export declare function registerProviderRuntime(runtime: ProviderRuntime, owner?: ProviderRuntimeOwner): boolean;
+/**
+ * 按 id 取（未注册返回 `undefined`，由调用方决定报错措辞）。
+ *
+ * ⚠️ **失活归属的条目视为「未注册」**：把它交出去等于把死 ctx 的实例交给
+ * `aggregate-expiry` / `account-probe`，症状是同一句
+ * `cannot get required service … in inactive context`。
+ */
 export declare function runtimeOf(provider: string): ProviderRuntime | undefined;
-/** 注册共享余额缓存（`src/index.ts` 的 `apply()` 调用）。 */
-export declare function registerBalanceCache(cache: BalanceCache): void;
-/** 取共享余额缓存；未注册返回 `undefined`（调用方回退到自己的原路径）。 */
-export declare function balanceCacheOf(): BalanceCache | undefined;
+/**
+ * 按归属回收条目（`src/index.ts` 在 `ctx.effect` 里调用，参数就是它自己的 fiber）。
+ *
+ * ⚠️ **只删 `owner` 完全相等的条目**：fiber 重启竞态里新 fiber 可能已经接管了
+ * 这些 id，无条件按 id 删会把**新 fiber 的**条目一起删掉（那正是「后注册者胜 +
+ * 旧 dispose 清表」这条路线的经典定时炸弹）。归属比较用**对象引用**。
+ *
+ * @returns 实际删掉的条数（调用方可用于诊断；不返回值也不影响语义）
+ */
+export declare function releaseProviderRuntimes(owner: ProviderRuntimeOwner): number;
+/** 注册共享余额缓存（`src/index.ts` 的 `apply()` 调用，第二参传 `ctx.fiber`）。 */
+export declare function registerBalanceCache(cache: BalanceCache, owner?: ProviderRuntimeOwner): void;
+/** 取共享余额缓存；未注册（或归属 fiber 已失活）返回 `undefined`（调用方回退到自己的原路径）。 */
+export declare function balanceCacheOf(caller?: ProviderRuntimeOwner): BalanceCache | undefined;
 /**
  * 按 provider id 从一张 `expiry` 表里取实现。
  *
@@ -743,8 +818,10 @@ export declare function expiryOf(table: Readonly<Record<string, NonNullable<Prov
 /**
  * 清空注册表。
  *
- * ⚠️ 只给**单测**与热重载用。生产路径不应调用 —— 清空后所有 provider 的能力
- * 一起消失，而 `apply()` 不会重新注册（它只在启动时跑一次）。
+ * ⚠️ 只给**单测**与热重载用。生产路径**不应**调用 —— 生产走
+ * `releaseProviderRuntimes(ctx.fiber)` 的**按归属回收**（只删自己那批，
+ * 不会误删新 fiber 刚接管的条目）。整表清空会让所有 provider 的能力一起消失，
+ * 而 `apply()` 不会重新注册（它只在启动时跑一次）。
  */
 export declare function clearProviderRuntimes(): void;
 /**
@@ -752,6 +829,10 @@ export declare function clearProviderRuntimes(): void;
  *
  * ⚠️ 保持**注册顺序**（`Map` 的插入序），不要排序、不要 Set 化 ——
  * 排障时「哪个 provider 先注册上」是有用信息。
+ *
+ * ⚠️ 与 {@link wiredRefreshTargets} **同一套归属判据**（`usableFor`）：
+ * 两个派生表对「什么算可用」必须给出一致答案，否则「诊断输出说有、续期表里没有」
+ * 这类不一致会把排障带偏。
  */
 export declare function registeredRuntimeIds(): string[];
 /**
@@ -782,6 +863,17 @@ export declare function registeredRuntimeIds(): string[];
  * ⇒ 必须包一层 `.call(rt.auth, pool)`；直接传 `rt.auth.refreshAll` 引用会丢 `this`，
  * 调用即抛 `Cannot read properties of undefined`。
  * （Task 2 的 `refreshAccount` 也用包一层的方式，同因。）
+ *
+ * ## ⚠️ 只交**归属 fiber 还活着**的条目（独立对抗审计 P1-a，见表 `runtimes` 的注释）
+ *
+ * 修前 fiber `dispose A → 加载 B` 之后，本表会交出**A 注册的** auth 实例 ⇒
+ * B 的续期轮读 A 的死 ctx ⇒ 每轮 `cannot get required service "credentials" in
+ * inactive context`，而 B 自己的实例一次都不会被调到。现在由**注册侧接管** +
+ * **卸载侧按归属回收** + 本处**失活归属过滤** 三层一起挡住。
+ *
+ * ⚠️ 保持**零参**：本仓库有一批源码级守卫逐字断言 `wiredRefreshTargets()` 的
+ * 零参形态（见 `usableFor` 的注释），加形参会让它们当场变红 —— 而「当前 fiber」
+ * 这一维由注册侧的归属接管替代，见同处说明。
  */
 export declare function wiredRefreshTargets(): Array<readonly [string, (pool: AccountPool) => Promise<void>]>;
 //# sourceMappingURL=provider-runtime.d.ts.map

@@ -66,7 +66,8 @@ export interface AstudioApiKeyPick {
     /** 命中判据的那条 `data[]` 的 `model`（证明取的是哪个模型行的 key）。 */
     model: string;
     /** 命中方式；`none` = 一条 api_key 都没有。 */
-    via: 'is_current' | 'is_default' | 'first' | 'none';
+    /** `disk` = 直接采用磁盘 `modelBearerToken`（不请求 configs，见 #190 实测）。 */
+    via: 'disk' | 'is_current' | 'is_default' | 'first' | 'none';
     /** 是否**终态**（账号后端明确没有可用凭据 ⇒ 要人工重登）。 */
     terminal: boolean;
     /** 失败/终态的可读原因（成功时为空串）。 */
@@ -266,8 +267,8 @@ export declare class AstudioAuth extends Service {
      * 拉取远端模型目录：`GET {catalogBaseUrl}{catalogPath}`，解
      * `{code:0,data:{models:[…]}}` 信封。
      *
-     * ⚠️ **不能**走 `{maasBaseUrl}/models`：实测恒 **404** `page not found`
-     *（`/model-gateway/v1/models` 与 `/api/v1/model-manager/models` 是两个不同前缀，
+     * ⚠️ **不能**走 `{maasBaseUrl}/models`：实测恒 **404/405**
+     *（推理网关与 `/api/v1/model-manager/models` 是两个不同域/前缀，
      * 见 `astudio-product.ts` 模块头第 1 条）。
      * ⚠️ 返回**未过滤**的解析结果：可见性过滤（剔 `visibility:hide` 的内部别名）
      * 由适配器用 `astudioVisibleModels` 做 —— 一处只干一件事，且

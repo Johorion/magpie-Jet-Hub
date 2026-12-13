@@ -66,11 +66,13 @@
  * 活动状态是**每日 10:00（UTC+8）刷新**的（响应里
  * `description: "每日 10:00（UTC+8）刷新，领取后 30 天有效"`）。
  */
+import { getChannelFetcher } from './channel-http-client.js';
 import { roundCredits } from './credits.js';
 import { QODER_BILLING_UTC_OFFSET_MS } from './model-queue.js';
 import { networkBlockedHint } from './network-hint.js';
 import { withQoderMachineHeadersAsync } from './qoder-machine.js';
 import { qoderBearerToken } from './qoder.js';
+import { QODER_ADD_ON_PACKAGE } from './qoder-web-usage.js';
 /** 用量接口路径（挂 `openApiBase`）。 */
 export const QODER_USAGE_PATH = '/sash/api/v2/me/usage';
 /** 活动列表路径（挂 `openApiBase`）。 */
@@ -325,8 +327,8 @@ export function isQoderNotActivated(campaigns, machineHeadersPresent = false) {
  * ⚠️ **两个头都必需，缺一都会让服务端不下发「可领取」的活动**：
  *
  * 1. `Cosy-ClientType` = `sashClientType`（`'10'` = 桌面 app 身份）。
- *    用 `clientMetadata.client_type`（`'5'` = CLI）时 `/sash/api/v1/me/campaigns`
- *    恒返回 `campaigns:[]`。
+ *    `/sash` 不得复用 `/algo` 的默认 CLI `clientMetadata` 或 app-only `appClientMetadata`；
+ *    此端点仍必须按其独立契约使用 `sashClientType`。
  * 2. `Cosy-MachineToken` + `Cosy-MachineType`（**必须成对**，见
  *    `qoder-machine.ts`）。只用 `'10'` 时服务端只回一条 `VIEW_DETAILS`，
  *    **没有** `CLAIM_BENEFIT/CLAIMABLE` → 插件误判「今天已领」。
@@ -370,6 +372,13 @@ function readNumber(source, key) {
         return Number.isFinite(parsed) ? parsed : undefined;
     }
     return undefined;
+}
+/** 安全读布尔字段（只认真正的布尔值；缺失/其它类型一律 `undefined` = 未知）。 */
+function readBoolean(source, key) {
+    if (typeof source !== 'object' || source === null)
+        return undefined;
+    const value = source[key];
+    return typeof value === 'boolean' ? value : undefined;
 }
 /** 安全读字符串字段。 */
 function readString(source, key) {
@@ -532,6 +541,7 @@ function toPackage(name, quota, options = {}) {
         cycleEndTime: '',
         expiredTime: expIsPermanent ? '' : expiredTimeRaw,
         ...(deductionEndTime !== undefined ? { deductionEndTime } : {}),
+        ...(options.expiryUnknown === true ? { expiryUnknown: true } : {}),
     };
 }
 /**
@@ -540,11 +550,14 @@ function toPackage(name, quota, options = {}) {
  * 返回 `null` 表示**查不到**（网络失败 / 401 / 响应形状非法），
  * 与「余额为 0」严格区分 —— 失败时 UI 应显示原因而不是 0。
  *
- * 企业版账号（`displayMode === 'enterprise'`）返回 `null`：
- * 那种模式不提供额度数字，只给一个外部链接（`enterpriseUsage.detailUrl`），
- * 报 0 会误导用户以为没额度。
+ * 企业版账号有**两种互不重叠的形态**，别混为一谈：
+ * - `displayMode === 'enterprise'`：那种模式不提供额度数字，只给一个外部链接
+ *   （`enterpriseUsage.detailUrl`），报 0 会误导用户以为没额度 ⇒ 返回 `null`；
+ * - `userType === 'enterprise'`（2026-11-09 实测）：`displayMode` 仍是 `'qoder'`，
+ *   额度数字在 `qoderUsage.orgResourcePackage`，由 `parseQoderUsage` 正常解析，
+ *   **不**落本函数的企业分支。
  */
-export async function fetchQoderCreditBalance(credential, product, fetcher = fetch) {
+export async function fetchQoderCreditBalance(credential, product, fetcher = getChannelFetcher(product.id)) {
     const detailed = await fetchQoderBalanceDetailed(credential, product, { fetcher });
     return detailed.balance;
 }
@@ -571,13 +584,17 @@ export async function fetchQoderCreditBalance(credential, product, fetcher = fet
  * 2. **HTTP 层**：401/403 = 凭据；其它非 2xx = 服务端（带状态码）。
  * 3. **形状层**：非 JSON / 非对象 / 缺 `qoderUsage` / 一个包都没解析出来。
  * 4. **企业版**：`displayMode === 'enterprise'` ⇒ 上游本就不给数字（不是故障）。
+ *    ⚠️ 与 `userType === 'enterprise'`（额度在 `orgResourcePackage`、
+ *    `displayMode` 仍是 `'qoder'`）**不是同一形态** —— 后者由
+ *    `parseQoderUsage` 正常解析，不会走到这里的企业分支。
+ *
  *
  * @returns 成功时 `{ balance }`；失败时 `{ balance: null, error }`。
  *   ⚠️ 永远返回 `balance` 字段（共享骨架靠 `balance` 判定成败，
  *   `error` 只影响文案 —— 见 `provider-runtime.ts` 的 `ProviderBalanceDetail`）。
  */
 export async function fetchQoderBalanceDetailed(credential, product, options = {}) {
-    const fetcher = options.fetcher ?? fetch;
+    const fetcher = options.fetcher ?? getChannelFetcher(product.id);
     const timeoutMs = options.timeoutMs ?? QODER_CREDITS_TIMEOUT_MS;
     const url = `${product.openApiBase}${QODER_USAGE_PATH}`;
     /**
@@ -637,8 +654,22 @@ export async function fetchQoderBalanceDetailed(credential, product, options = {
              *    保留「换网络 / HTTPS_PROXY」作为**全局**出路仍正确（它们确实都能用），
              *    但不得再声称「没有按账号代理入口」。
              */
-            remedy: '插件进程不走系统代理；请在能直接访问该地址的网络下使用，'
-                + '或为插件进程配置出口代理后在启动 DSH 前导出 HTTPS_PROXY。',
+            /**
+             * ⚠️ **PR #205 起「导出 HTTPS_PROXY」这条出路已失效**（必须改文案）。
+             *
+             * PR #205 的 `src/network-config.ts` / `channel-http-client.ts` **刻意不读**
+             * 进程级 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` /
+             * `NODE_USE_ENV_PROXY`（README §8.3 已逐字写明「严禁也不读取」），
+             * 目的是不让本可直连的国内渠道误走代理、也不让跨渠道共用连接池。
+             *
+             * ⇒ 文案若还叫用户「启动前导出 HTTPS_PROXY」，用户照做**什么也不会发生**
+             *   —— 这是本仓明令禁止的「把可操作的原因换成一句无从下手的猜测」的镜像：
+             *   给了条**无效**的操作指引。
+             * ⇒ 改为指向**现在真的有效**的入口：账号卡片「代理」/ 设置「网络与代理」。
+             */
+            remedy: '插件进程不走系统代理、也不读取 HTTPS_PROXY 等环境变量；'
+                + '请在能直接访问该地址的网络下使用，或在 Jet Hub 里配置出口代理'
+                + '（Qoder 账号卡片 →「代理」，或 设置 →「网络与代理」）。',
         });
         if (hint !== undefined)
             return { balance: null, error: hint };
@@ -705,13 +736,59 @@ function parseQoderUsage(qoderUsage) {
         packages.push(userQuota);
     // ⚠️ 刻意**不传** `expiresAtMs`：`addOnQuota` 没有任何日期字段，
     //    传了就是把套餐的哨兵按到资源包头上。
-    const addOnQuota = toPackage('资源包', qoderUsage.addOnQuota);
+    // ⚠️⚠️ 但**必须**传 `expiryUnknown`（Gitee issue IKTLMX，2026-11-08）：
+    //    「上游没给日期」**不等于**「永不到期」。这一池是官方用量页里
+    //    「30 × 100 credits、逐笔 30 天后作废」的每日领取批次，说「永久」是
+    //    事实错误（报障者截图：有效期 2026-11-07 … 2026-12-07）。置位后分桶
+    //    行为一格不变（仍是 `permanent`，永久锁 / 选号 / 聚合轮换都不受影响），
+    //    只有卡片文案改成「到期未知」。
+    const addOnQuota = toPackage(QODER_ADD_ON_PACKAGE, qoderUsage.addOnQuota, { expiryUnknown: true });
     if (addOnQuota !== undefined)
         packages.push(addOnQuota);
     const dedicated = qoderUsage.dedicatedResourcePackages;
     if (Array.isArray(dedicated)) {
         for (const item of dedicated) {
             const pkg = toPackage(readString(item, 'name') ?? readString(item, 'id') ?? '专用资源包', item, { expiredTime: readString(item, 'expiresAt') ?? readString(item, 'expires_at') ?? '' });
+            if (pkg !== undefined)
+                packages.push(pkg);
+        }
+    }
+    // 企业版账号（`userType: 'enterprise'`，2026-11-09 qodercn 真实凭据实测）：
+    // 该形态下 `userQuota` / `addOnQuota` **都不下发**，额度只在
+    // `orgResourcePackage`（`{used, remaining, percentage, unit, cap, available}`）——
+    // 不解析它 ⇒ 企业账号报「积分查询失败（响应未包含任何额度包）」。
+    // ⚠️ 该层没有 `total`，`cap` 即总额 —— 映射后复用同一 `toPackage`
+    //（红线：同一语义只留一份实现）。
+    //
+    // ⚠️⚠️ 三条边界（2026-11-09 PR #182 审计，全部实测过）：
+    //  ① **`cap` 不能直接当 `total` 用**。上游会漏字段、给 `0` 或负值，直接透传
+    //     会产出「remaining 3000 / total 0」的**假分母**（面板按
+    //     `${remaining} / ${total}` 渲染成「3000 / 0」，与 `src/credits.ts`
+    //     「不得并列显示假分母」冲突）。`cap` 非正数时用 `used + remaining` 兜底；
+    //     两者都读不到 ⇒ **不产出包**（保持 `null` = 查不到，而不是「余额 0」）。
+    //  ② **到期必须置 `expiryUnknown`**（Gitee issue **IKTLMX** 的置位纪律）。
+    //     本层没有任何逐包日期字段，而同一响应的 `qoderUsage.expiresAt` 只归属
+    //     套餐额度（见上）⇒ 企业池正是「会过期、但拿不到逐笔日期」的形态，
+    //     不置位就会渲染成「**永久**」。置位后分桶仍是 `permanent`
+    //    （永久锁 / 选号 / 聚合轮换零变化），只把卡片文案改成「到期未知」。
+    //  ③ **`available === false` ⇒ `active: false`**（该池当前不可用，不得进入
+    //     聚合轮换 / 套餐徽标）。`available` 的确切语义上游没有文档 ⇒ 只对
+    //     显式 `false` 降级，缺失/非布尔值一律按可用处理。
+    const orgPkg = qoderUsage.orgResourcePackage;
+    if (typeof orgPkg === 'object' && orgPkg !== null && !Array.isArray(orgPkg)) {
+        const cap = readNumber(orgPkg, 'cap');
+        const remaining = readNumber(orgPkg, 'remaining');
+        // 至少要有一个「额度数字」才认这个包；只有 `used` 不构成合法形状。
+        if (cap !== undefined || remaining !== undefined) {
+            const used = readNumber(orgPkg, 'used');
+            const total = cap !== undefined && cap > 0
+                ? cap
+                : Math.max(0, (used ?? 0) + (remaining ?? 0));
+            const pkg = toPackage('企业资源包', { ...orgPkg, total }, {
+                // 显式 `false` 才降级；`true` / 缺失 / 非布尔值都按可用处理。
+                active: readBoolean(orgPkg, 'available') !== false,
+                expiryUnknown: true,
+            });
             if (pkg !== undefined)
                 packages.push(pkg);
         }
@@ -842,7 +919,7 @@ async function loadCampaigns(credential, product, fetcher) {
  *   **不可逆**的方向上。刷新前一律判 `false`（见 `hasQoderCampaignRefreshedToday`）。
  * - `dailyCredit`：可领活动声明的 `benefit.amount`（实测 100）。
  */
-export async function fetchQoderCheckinStatus(credential, product, fetcher = fetch, nowMs = Date.now()) {
+export async function fetchQoderCheckinStatus(credential, product, fetcher = getChannelFetcher(product.id), nowMs = Date.now()) {
     const loaded = await loadCampaigns(credential, product, fetcher);
     if (loaded === undefined)
         return null;
@@ -892,12 +969,29 @@ function claimableCampaigns(parsed) {
 function parseClaimResult(body) {
     if (typeof body !== 'object' || body === null || Array.isArray(body))
         return {};
-    const root = body;
+    const top = body;
+    // ⚠️ 上游若把结果包一层 `data`，只看顶层会把「BLOCKED」读成「无结论」⇒
+    // 旧逻辑会落到 claimed+0（假成功）。顶层没有 status 时下钻一层。
+    const root = readString(top, 'status') === undefined
+        && typeof top.data === 'object' && top.data !== null && !Array.isArray(top.data)
+        ? top.data
+        : top;
+    const failureCode = readString(root, 'failureCode') ?? readString(root, 'failure_code');
     return {
         ...readString(root, 'status') !== undefined ? { status: readString(root, 'status') } : {},
         ...typeof root.replayed === 'boolean' ? { replayed: root.replayed } : {},
+        ...failureCode !== undefined ? { failureCode: failureCode.trim() } : {},
         ...benefitAmount(root) !== undefined ? { amount: benefitAmount(root) } : {},
+        ...claimExpiresAtMs(root) !== undefined ? { expiresAtMs: claimExpiresAtMs(root) } : {},
     };
+}
+/** 领取响应顶层 `expiresAt`（ISO 串，实测 `2026-10-21T14:54:12.176671Z`）→ 毫秒。 */
+function claimExpiresAtMs(root) {
+    const raw = readString(root, 'expiresAt') ?? readString(root, 'expires_at');
+    if (raw === undefined)
+        return undefined;
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) && ms > 0 && !isPermanentSentinelMs(ms) ? ms : undefined;
 }
 /**
  * 领取一个活动的积分。
@@ -908,7 +1002,7 @@ function parseClaimResult(body) {
  *
  * ⚠️ **请求体必须是空串**（抓包实测 `content-length: 0`）。
  */
-export async function claimQoderCampaign(credential, product, campaignId, fetcher = fetch) {
+export async function claimQoderCampaign(credential, product, campaignId, fetcher = getChannelFetcher(product.id)) {
     const url = `${product.openApiBase}${QODER_CAMPAIGNS_PATH}/${encodeURIComponent(campaignId)}/claim`;
     let response;
     try {
@@ -934,14 +1028,32 @@ export async function claimQoderCampaign(credential, product, campaignId, fetche
         return { kind: 'failed', code: response.status, message: describeNonJson(response.status, text) };
     }
     const result = parseClaimResult(body);
+    /**
+     * ⚠️ failureCode 必须**先于** replayed/status 判：设备锁响应可能同时带
+     * `replayed`，先判 replayed 会把设备锁原因吞掉。大小写/尾空格做归一。
+     */
+    const failureCode = result.failureCode?.trim().toUpperCase();
+    if (failureCode === 'SAME_PERSON_ALREADY_CLAIMED') {
+        return {
+            kind: 'already-claimed',
+            message: '同一设备今日已由其它 Qoder 账号领取（上游设备锁），换设备或明日再试',
+        };
+    }
     // `replayed:true` = 本次活动此前已领（服务端回放上次结果）。
     if (result.replayed === true) {
         return { kind: 'already-claimed', message: '今天已领取' };
     }
-    if (result.status !== undefined && result.status !== 'CLAIMED') {
-        return { kind: 'failed', code: -1, message: `领取未成功（status=${result.status}）` };
+    if (result.status !== 'CLAIMED') {
+        const suffix = failureCode === undefined ? '' : `，failureCode=${result.failureCode}`;
+        return { kind: 'failed', code: -1, message: `领取未成功（status=${result.status ?? '未返回'}）${suffix}` };
     }
-    return { kind: 'claimed', credit: result.amount ?? 0, streakDays: 0, isStreakDay: false };
+    const credit = result.amount ?? 0;
+    return {
+        kind: 'claimed', credit, streakDays: 0, isStreakDay: false,
+        ...credit > 0 && result.expiresAtMs !== undefined
+            ? { grants: [{ amount: credit, expiresAtMs: result.expiresAtMs }] }
+            : {},
+    };
 }
 /** 非 JSON 响应的可读原因（凭据失效时网关返回 HTML）。 */
 function describeNonJson(status, text) {
@@ -969,7 +1081,7 @@ function describeNonJson(status, text) {
  * 界面就显示「今天已领取」，与 IDE 的「可领取」直接矛盾。
  * 二者语义完全不同：`inactive` = 没东西可领；`already-claimed` = 领过了。
  */
-export async function claimQoderDailyCheckin(credential, product, fetcher = fetch, nowMs = Date.now()) {
+export async function claimQoderDailyCheckin(credential, product, fetcher = getChannelFetcher(product.id), nowMs = Date.now()) {
     const loaded = await loadCampaigns(credential, product, fetcher);
     if (loaded === undefined) {
         return { kind: 'failed', code: -1, message: '活动列表查询失败' };
@@ -1009,21 +1121,39 @@ export async function claimQoderDailyCheckin(credential, product, fetcher = fetc
         return { kind: 'inactive', message: '当前没有可领取的活动' };
     }
     let total = 0;
+    const grants = [];
     let firstError;
+    /**
+     * ⚠️ already-claimed 的**具体原因**也要往上透传（2026-11-03 审计 P1）：
+     * 设备锁（SAME_PERSON_ALREADY_CLAIMED）与「本账号今天领过」是两件事，
+     * 旧汇总只收集 failed 的 message，设备锁文案会在这一层被换成通用
+     * 「今天已领取」⇒ 用户以为本账号领过了，而实际是设备被别的账号占用。
+     */
+    let firstAlreadyClaimed;
     for (const target of targets) {
         const outcome = await claimQoderCampaign(credential, product, target.campaignId, fetcher);
-        if (outcome.kind === 'claimed')
+        if (outcome.kind === 'claimed') {
             total += outcome.credit;
+            if (outcome.grants !== undefined)
+                grants.push(...outcome.grants);
+        }
         else if (outcome.kind === 'failed' && firstError === undefined)
             firstError = outcome.message;
+        else if (outcome.kind === 'already-claimed' && firstAlreadyClaimed === undefined) {
+            firstAlreadyClaimed = outcome.message;
+        }
     }
     // ⚠️ 三条返回都带 `stale`：刷新前领到的是**昨天那条**的补领 —— 它是一次
     // 真实动作（该如实报「领取成功」），但**不证明今天已被处理**，记账方必须
     // 能把这两种情况分开（否则当天 10 点刷新后的额度就没人领了）。
-    if (total > 0)
-        return { kind: 'claimed', credit: total, streakDays: 0, isStreakDay: false, ...stale };
+    if (total > 0) {
+        return {
+            kind: 'claimed', credit: total, streakDays: 0, isStreakDay: false, ...stale,
+            ...grants.length > 0 ? { grants } : {},
+        };
+    }
     if (firstError !== undefined)
         return { kind: 'failed', code: -1, message: firstError };
-    return { kind: 'already-claimed', message: '今天已领取', ...stale };
+    return { kind: 'already-claimed', message: firstAlreadyClaimed ?? '今天已领取', ...stale };
 }
 //# sourceMappingURL=qoder-credits.js.map

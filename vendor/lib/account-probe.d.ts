@@ -32,6 +32,7 @@ import { type LlmAdapter } from '@deepseek-ai/dsh-llm';
 import type { BuddyCredential } from './buddy.js';
 import type { LobsteraiCredential } from './lobsterai.js';
 import type { QoderCredential } from './qoder.js';
+import type { QoderTrafficProvider } from './qoder-traffic-guard.js';
 import type { ClineCredential } from './cline.js';
 import type { ZcodeCredential } from './zcode.js';
 import type { TraeCredential } from './trae.js';
@@ -51,6 +52,7 @@ type ProbeCredential = CodeArtsCredential | BuddyCredential | LobsteraiCredentia
  * 真实的 {@link AccountPool} 结构上即满足此接口。
  */
 export interface ProbePool {
+    qoderTrafficGuardEnabled?(provider: QoderTrafficProvider): boolean;
     /** 按 id 查找账号（含已停用）。 */
     findAccount(id: string): ProviderAccountEntry | undefined;
     /** 列出某 provider 的全部账号（含已停用）。 */
@@ -66,6 +68,13 @@ export interface ProbePool {
      * **新**时刻写回，否则存储停在旧值、UI 不再显示限流。
      */
     updateModelRateLimit(accountId: string, modelId: string, resetAtMs: number): Promise<void>;
+    /**
+     * 清除账号级**封禁**标记（Gitee issue IKS2MV）。
+     *
+     * 与限流标记是**两笔账**：封禁只能靠「实测通过 / 人工重置 / 重新登录」清除，
+     * 不随时间过期。可选 —— 单测的替身池可能不实现它（缺了就跳过，不影响探测结论）。
+     */
+    clearAccountPolicyBlocked?(accountId: string): Promise<boolean>;
 }
 /** 探测依赖注入点（测试可覆盖）。 */
 export interface ProbeDeps {
@@ -98,7 +107,9 @@ export interface ProbeDeps {
  * ⚠️ 判据是 `runtime?.probe === undefined` —— **不能**只看 `runtimeOf(provider)`
  * 是否有值：只注册了 `expiry` 等其它域的 provider **同样不支持重测**。
  */
-export declare function adapterForProbe(provider: string, refName: string, credential: unknown, entry?: ProviderAccountEntry): LlmAdapter;
+export declare function adapterForProbe(provider: string, refName: string, credential: unknown, entry?: ProviderAccountEntry, options?: {
+    qoderTrafficGuardEnabled?: boolean;
+}): LlmAdapter;
 /**
  * 重测单个账号：对该账号每个带限流标记的模型发一次真实请求，
  * 正常返回的模型清除标记。
@@ -153,8 +164,15 @@ export declare function testAccount(pool: ProbePool, accountId: string, modelId:
  * 重置单个账号：不测试，直接清除该账号的全部限流标记。
  * @returns 清除的标记条数与涉及的账号数（此处恒为 0 或 1）。
  */
+/**
+ * 重置单个账号的限流标记。
+ *
+ * ⚠️ 同时清掉**账号级封禁标记**（Gitee issue IKS2MV）：这是「重置」按钮的语义
+ * ——「我确认这个账号现在是好的，把它的坏状态全清掉」。只清限流而留下封禁，
+ * 会让用户点了重置、面板仍红、选号仍排除它（按钮看起来失灵）。
+ */
 export declare function resetAccount(pool: ProbePool, accountId: string): Promise<RpcResetResponse>;
-/** 重置某 provider 下全部账号（含已停用账号）的限流标记。 */
+/** 重置某 provider 下全部账号（含已停用账号）的限流标记与封禁标记。 */
 export declare function resetAllAccounts(pool: ProbePool, provider: string): Promise<RpcResetResponse>;
 export {};
 //# sourceMappingURL=account-probe.d.ts.map

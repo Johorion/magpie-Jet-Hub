@@ -14,16 +14,76 @@
  * 而 `/models`、`/points/*` 只认 `token`。故 `stream()` 用
  * `loomyChatHeaders()`（两个都发），`listModels()` 用 `loomyBusinessHeaders()`。
  */
-import { LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm';
+import { LlmError } from './llm-error-compat.js';
+import { LlmAdapter, ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import { nextUtc8DayStartMs } from './model-queue.js';
 import { createModelCatalog, isCatalogFresh, isCatalogFreshFor } from './model-catalog.js';
 import { RemoteCatalogGate } from './remote-catalog-gate.js';
 import { broadcastCatalogChanged } from './catalog-broadcast.js';
+import { looksLikeUpstreamProviderError } from './upstream-error.js';
 import { LOOMY_AUTH_ERROR_CODE, isLoomyChatModel, isLoomyExpired, loomyChatHeaders, loomyDisplayName, parseLoomyEnvelope, splitLoomyRate, } from './loomy.js';
-import { LOOMY, loomyContextWindow, loomySupportsImage } from './loomy-product.js';
+import { LOOMY, LOOMY_EFFORTS, loomyContextWindow, loomySupportsImage, } from './loomy-product.js';
 import { registerAdapterIdempotent, } from './llm-register-compat.js';
 import { collectImages, consumeOpenAiSse, errorDetail, httpErrorCode, isTransportError, serializeMessages, } from './openai-compat.js';
 import { planSessionTitleThinking } from './session-title.js';
+/**
+ * 档位 id 数组 → `LlmResolvedModelInfo['reasoning']`（**唯一**实现）。
+ *
+ * ⚠️ 抽成模块级纯函数是因为它现在有**三个**消费者：目录内条目走
+ * `LoomyAdapter.reasoningFor`，目录外 id 的**声明**走 `unknownModelReasoning`，
+ * 目录外 id 的 **wire 白名单**走 `stream()`（2026-11-06 审计 #9：声明与上行
+ * 不同源会让用户选的档位静默蒸发成服务端默认档，且零提示）。
+ * 两套实现会漂移成「目录内下发 high、目录外不发」这类静默缺陷 ——
+ * 与本仓库红线「同一 provider 内不得有两套同义判据」同型。
+ *
+ * 三条口径：
+ * 1. `efforts` **原样取远端顺序**（服务端下发的就是展示顺序，DSH 当作展示序）；
+ * 2. `defaultEffort` **必须落在 `efforts` 内** —— DSH 会拿它直接发请求，
+ *    给一个不存在的档位会抛 `UNSUPPORTED_REASONING_EFFORT`，比不给更糟；
+ * 3. 档位为空时不声明 `reasoning`（UI 显示「当前模型未提供推理等级」）。
+ *
+ * @param efforts - 档位 id 列表（远端 `reasoning_efforts` 或兜底表同名字段）。
+ * @returns 可直接进 `resolveModel()` 的 `reasoning`，或 `undefined` 表示不声明。
+ */
+export function reasoningFromEfforts(efforts) {
+    if (efforts === undefined || efforts.length === 0)
+        return undefined;
+    // ⚠️ **默认档用本插件自己的「高」，不采信远端的 `default_reasoning_effort`**（用户要求）。
+    // 依据：远端声明的是 `low`，而 DSH 的 `effectiveEffort` 直接取 `defaultEffort`
+    // （`dsh-client-ui-model-selection`：`state.current?.reasoningEffort ?? reasoning?.defaultEffort`），
+    // 即「用户没选时发哪个档」完全由这里决定 —— 沿用 low 会让默认思考偏浅。
+    const defaultEffort = LOOMY_PREFERRED_DEFAULT_EFFORT;
+    const hasDefault = efforts.includes(defaultEffort);
+    return {
+        efforts: efforts.map((id) => ({
+            id: ReasoningEffortId(id),
+            // 未登记的中文名回退到 id 本身（新档位上线时不至于空白）。
+            name: LOOMY_EFFORT_NAMES[id] ?? id,
+        })),
+        ...hasDefault ? { defaultEffort: ReasoningEffortId(defaultEffort) } : {},
+    };
+}
+/**
+ * 目录外 id（目录与兜底表都没有）的档位声明 —— **唯一接线**（2026-11-06 审计 #9 修复）。
+ *
+ * ⚠️⚠️ 修复前 `stream()` 的 wire 白名单只查「目录 + 兜底表」，目录外 id 在
+ * **声明面**有五档（`unknownModelReasoning`）、在 **wire 面**却拿不到
+ * `reasoning_effort` —— 同一请求「声明有档、上行不发」，用户选的档位静默
+ * 蒸发成服务端默认档。收敛规则与骨架（`model-catalog.ts` 的
+ * `entry !== undefined ? entry.reasoning : config.unknownModelReasoning?.()`）
+ * 逐分支一致：
+ * - 目录内 → `LoomyAdapter.reasoningFor`（远端优先、兜底表补位）；
+ * - 目录外 → 这里（产品级五档：全部 chat 模型 `reasoning_efforts` 逐字相同）。
+ *
+ * 档位是**产品级**事实而非模型级事实，这正是对未知 id 也敢给的理由；
+ * 对照：`unknownModelContextWindow` 刻意不提供（窗口是模型级事实，编造 = 假窗口）。
+ *
+ * 两个消费者：目录外 id 的声明（`unknownModelReasoning`）与 wire 白名单（`stream()`），
+ * 必须引用**同一个**函数 —— 换任何一份手写实现都会在这两者之间重新裂开。
+ */
+function offCatalogReasoning() {
+    return reasoningFromEfforts([...LOOMY_EFFORTS]);
+}
 /** 本适配器注册的 provider 路由名（等价于 `LOOMY.id`）。 */
 export const PROVIDER = 'loomy';
 /**
@@ -95,6 +155,46 @@ function readInputModalities(entry) {
  * 模型的输入模态含 `image`（能看图），那不是生图模型。
  * ⚠️ 展示名经 `loomyDisplayName` 规范化（远端原值是三种括号风格混用）。
  */
+/**
+ * ★★★ **多账号目录取并集**（GitHub #207）。
+ *
+ * ## 缺陷
+ *
+ * 目录原先只拉「手动顺序里第一个可用账号」的远端目录（`fetchRemoteModels` 里
+ * `pool.getAvailableAccount(LOOMY.id, '')`）⇒ 第二个账号独有的模型在模型选择器里
+ * **永久选不到**。实测两账号目录 10 vs 2 条、差集 2 个模型。
+ *
+ * 这与 `agnescode`（`catalog()` 里 `merged` 并集）和 `qoder`（远端按账号下发必须并集）
+ * 是同一类坑，loomy 是漏网的那家。
+ *
+ * ## ⚠️ 为什么并集是对的（有真机实测，不是推断）
+ *
+ * 报障者做的决定性实验（2026-12-01，真实凭据、逐个串行、SSE 流）：
+ * **目录 ≠ 可用性** —— 账号 A 能调 B 独有的 `spark.x2.6-low` / `spark.x2.6-4b`（均 200 OK），
+ * 账号 B 也能调 A 独有的 `spark.x2.6` / `GLM-5.3-Flash`（均 200 OK）。
+ *
+ * ⇒ 因此**不需要**给选号加「只挑含该模型的账号」的过滤（那会把可用组合凭空砍掉）；
+ * 只要把目录并起来让模型**可选**即可 —— 任何账号都能服务它们。
+ *
+ * ## 合并规则
+ *
+ * 按 `id`（上游 `model_item_key` 规范化后的 id，请求里用它路由）去重，**先到先得**：
+ * 同一 id 在两个账号的目录里可能带不同 `name`/`tags`（活动标签按账号下发），
+ * 保守取**先出现**的那份，不拼接、不覆盖 —— 拼接会造出上游没下发的组合。
+ */
+export function mergeLoomyRemoteCatalogs(catalogs) {
+    const merged = [];
+    const seen = new Set();
+    for (const catalog of catalogs) {
+        for (const entry of catalog) {
+            if (seen.has(entry.id))
+                continue;
+            seen.add(entry.id);
+            merged.push(entry);
+        }
+    }
+    return merged;
+}
 export function parseLoomyRemoteModels(payload) {
     const list = Array.isArray(payload)
         ? payload
@@ -241,6 +341,42 @@ const LOOMY_RATE_LIMIT_COOLDOWN_MS = 3_600_000;
  * `classifyRaccoonFailure` 是同一张表的两个实现，任一侧单方面改动都会造成
  * 本文件记的这起「同型复发」。回归用例用同一批真实报文喂两个分类器对拍。
  */
+/**
+ * ★★ **把上游响应头里的追踪标识摘出来**（2026-11-28，Gitee IKXQMQ）。
+ *
+ * ## 为什么需要
+ *
+ * 报障者在本插件得到 `loomy: 请求有误，请重试；若多次出现请更新应用版本`，
+ * 而**同一账号在 Loomy 官方 IDE 里正常**。那句话经核实**是上游原话**
+ * （本仓 `errorDetail()` 不截断、完整透传 message）。
+ *
+ * ⇒ 但**响应头一个都没读** ⇒ 上游若把业务码放在头里（很多网关这么做），
+ * 用户和我们都**永远看不到**。这与刚修的 codearts `TM.00000001`
+ * （文案要 logid 却不输出）是**同族缺陷**。
+ *
+ * ## 只取一层，不做猜测
+ *
+ * 只用**通用**的追踪头名（各家网关都用这几个），命中就附、没命中就不附 ——
+ * 不编造字段、不猜业务含义。
+ */
+export function loomyTraceHeadersOf(headers) {
+    if (headers === undefined || typeof headers.get !== 'function')
+        return '';
+    const names = ['x-request-id', 'x-trace-id', 'request-id', 'traceparent', 'x-log-id'];
+    const parts = [];
+    for (const name of names) {
+        let value = null;
+        try {
+            value = headers.get(name);
+        }
+        catch {
+            value = null;
+        }
+        if (typeof value === 'string' && value.trim().length > 0)
+            parts.push(`${name}=${value.trim()}`);
+    }
+    return parts.length === 0 ? '' : ` [${parts.join(' ')}]`;
+}
 export function classifyLoomyFailure(errorText, status) {
     // 认证类先判：403 可能只是权限/授权问题，绝不能落到 quota 而被写 24h 冷却。
     if (status === 401 || status === 403)
@@ -262,6 +398,38 @@ export function classifyLoomyFailure(errorText, status) {
         return 'quota';
     if (status === 429)
         return 'rate';
+    /**
+     * ★ **上游网关 5xx**（2026-11-21，GitHub issue #130）。
+     *
+     * ## 缺陷本体（报障者实测：单会话 51 次调用里 `llm/retry` 触发 23 次）
+     *
+     * | 上游报文 | 次数 | HTTP |
+     * |---|---|---|
+     * | `<html>…<title>504 Gateway Time-out</title>…openresty/1.15.8.2</html>` | 5 | 504 |
+     * | `该模型服务暂时不可用，请切换其他模型试试` | 18 | 503 |
+     *
+     * 这些原先全落 `other` ⇒ {@link shouldRotateLoomyAccount} 返 false ⇒
+     * **不换号**、直接抛 `SERVER` ⇒ 宿主 `llm-retry` 用**同一个号**退避重试 5 次
+     * （实测 `0.5s → 1.0s → 2.1s → 4.1s → 8.6s`），而该会话 prompt 已达
+     * **24.5 万 tokens** ⇒ 每次全量重发都是这个量级的 input 计费。
+     *
+     * ## 判据与 qoder 共用**同一份实现**
+     *
+     * `looksLikeUpstreamProviderError` 在 `src/upstream-error.ts`（唯一实现）。
+     * qoder 那次的实测规模：1374 会话 / 163 条失败里 504 HTML **74 次** +
+     * First Token Timeout **6 次**。此处**只多一道 `status >= 500` 闸门** ——
+     * 泛化会连 400 参数错一起收进来，白烧整池（报障者亦明确不建议）。
+     *
+     * ⚠️ `upstream` **不写冷却**（见 {@link recordsLoomyRateLimit}：只认
+     * `quota`/`rate`）。网关故障不是「这个号坏了」，写标记会把一次网关抖动
+     * 放大成「整池被封 24h」—— 与 2026-10-06 那次事故同型。
+     * ⚠️ 换号**是否真能绕开 504 未验证**（报障者如实登记了同一保留意见）：
+     * 若多个号共用同一台 openresty，换号只是把同一次失败重打 N 次。但对比现状
+     * （**同一个号**白重试 5 次、每次 24.5 万 tokens）仍是净收益，且至少有可能
+     * 命中不同的上游节点。
+     */
+    if (status >= 500 && looksLikeUpstreamProviderError(errorText))
+        return 'upstream';
     return 'other';
 }
 /**
@@ -272,6 +440,34 @@ export function classifyLoomyFailure(errorText, status) {
  */
 export function shouldRotateLoomyAccount(errorText, status) {
     return classifyLoomyFailure(errorText, status) !== 'other';
+}
+/**
+ * ★★ **是否值得「换下一个账号」** —— 与 {@link shouldRotateLoomyAccount} **不同**：
+ * `upstream`（上游网关 5xx）**不换号**。
+ *
+ * ## 为什么 upstream 不参与换号（2026-11-21 正向审计用数据推翻了我的第一版）
+ *
+ * 我第一版让 `upstream` 参与换号（对齐 qoder）。审计指出主形态是**模型级**故障：
+ *
+ * | 报文 | 次数 | 语义 |
+ * |---|---|---|
+ * | `该模型服务暂时不可用，请切换其他模型试试` | 18 / 23 | **模型级** —— 换账号大概率无效（同一模型在别的号上同样不可用）|
+ * | `<html>504 Gateway Time-out</html>` | 5/23 | 网关级，换号**可能**有效 |
+ *
+ * 而 swap 的代价：`LOOMY_MAX_ROTATE = 8` ⇒ 最坏 **8 发全量 prompt**，
+ * 比修前的「同一个号 1 次 + 宿主重试 5 次 = 6 发」更贵（池 ≥7 时 **+33% 成本**）。
+ * 而该会话 prompt 已达 **24.5 万 tokens** ⇒ 这是实打实的钱。
+ *
+ * ⇒ **只补归因，不动换号行为**（即报障者建议的「修法 1：零风险」）。
+ *   `upstream` 类的价值是：① 不再显示成「模型不可用」误导用户去手动切模型；
+ *   ② 不写冷却（网关抖动不是账号坏了）。
+ *
+ * ⚠️ **代价如实登记**：这只改归因，**不解决**「宿主 `llm-retry` 白重试 5 次」
+ *   （错误码仍是 `SERVER`，在宿主 `DEFAULT_RETRYABLE_CODES` 里）。要解决它得改
+ *   错误码或填准确 `providerRetryAfterMs`，属宿主策略面，本轮未动。
+ */
+export function rotatesLoomyAccount(cls) {
+    return cls !== 'other' && cls !== 'upstream';
 }
 /**
  * **Loomy 专属**：`HTTP 200 + 业务码 100002` 是否该按「认证失败、值得换号」处理。
@@ -405,6 +601,32 @@ export class LoomyAdapter extends LlmAdapter {
             loadCatalog: () => this.loadCatalogEntries(),
             // ⚠️ 未知 id 保守报 ['text']（宁可少报能力，也不报服务端可能不认的模态）。
             unknownModelInputModalities: () => ['text'],
+            /**
+             * ★ **目录外 id 仍声明档位**（2026-11-06 真实报障）。
+             *
+             * 缺陷形态：远端 `GET /models` 抓取失败 ⇒ `loadModels()` 退回兜底表 ⇒
+             * 兜底表里**没有**刚上架的模型（如 `DeepSeek-V4.1-Flash`）⇒ 该 id 走
+             * `model-catalog.ts` 的「目录外」分支 ⇒ **不声明 `reasoning`** ⇒ 用户在它上面
+             * 持久化过的 `xhigh` 被 `dsh-llm` 的 `resolveCallWithInfo` **硬抛**
+             * `UNSUPPORTED_REASONING_EFFORT`（`no clamping or aliasing is performed`）⇒
+             * **整轮失败，一个 token 都没发出去**，且没有任何降级路径。
+             *
+             * 为什么本家可以给：Loomy 的档位是**产品级**事实 —— 实测全部 chat 模型
+             * （含 2026-11-06 新上架的 `DeepSeek-V4.1-Flash`）下发的
+             * `reasoning_efforts` **逐字相同** `['none','low','medium','high','xhigh']`，
+             * 与具体模型无关。同理先例：`cline` 的档位来自产品配置、`codearts` 的思考
+             * 控制是顶层 `thinking.type`，两者都对本家「目录外 id」照样声明
+             * （见 `src/model-catalog.ts` 的 `unknownModelReasoning` 表格）。
+             *
+             * ⚠️ **刻意不提供 `unknownModelContextWindow`**：窗口是**该模型**的事实，
+             * 目录外 id 无从得知 ⇒ 编一个就是假窗口（分母错会让占用比与压缩阈值一起错，
+             * 比「不显示」更难发现）。这与上面档位的取舍**不同源**，不要一并改。
+             */
+            // 目录外 id 仍声明档位（2026-11-06 真报障：远端新上架模型未同步兜底表 ⇒
+            // 切模型即整轮失败）。⚠️ 与 stream() 的 wire 白名单引用**同一个**
+            // `offCatalogReasoning` —— 两个消费者换任何一份手写实现都会重新裂开
+            // （审计 #9：修复前白名单只查「目录 + 兜底表」，声明有档而 wire 不发）。
+            unknownModelReasoning: offCatalogReasoning,
             syncCatalog: () => this.syncCatalogEntries(),
             /**
              * ★ **强制重拉**（供后台 20 分钟刷新器与「用户改设置」）。
@@ -496,6 +718,16 @@ export class LoomyAdapter extends LlmAdapter {
                 // ⚠️ **只在成功时**记时刻：失败不写，否则一次抖动会把上界刷新掉、
                 //    下轮还要等满 20 分钟才发现上游没恢复。
                 this.catalogAt = this.options.now?.() ?? Date.now();
+                /**
+                 * ★ **落盘（SWR 写盘那一半）** —— 2026-11-21。
+                 *
+                 * ⚠️ 本家**只有一个目录来源**（`fetchRemoteModels` 注入）⇒「拿到非空目录」
+                 * 即 `complete`（与 `RemoteCatalogGate` 对裸布尔的归一化口径一致）。
+                 *
+                 * ⚠️ 用 `syncCatalogEntries()` 而不是 `catalogEntries()`：后者是 async
+                 * 且内部会 `await ensureRemoteModels()` ⇒ 在此处调用会重入闸门。
+                 */
+                this.catalog.rememberForDisk?.(this.syncCatalogEntries());
                 return true;
             });
             if (this.remoteModels !== undefined
@@ -556,26 +788,19 @@ export class LoomyAdapter extends LlmAdapter {
      * 2. `defaultEffort` **必须落在 `efforts` 内** —— DSH 会拿它直接发请求，
      *    给一个不存在的档位会抛 `UNSUPPORTED_REASONING_EFFORT`，比不给更糟；
      * 3. 远端未下发档位时不声明 `reasoning`（UI 显示「当前模型未提供推理等级」）。
+     *
+     * ⚠️ **已知残余（2026-11-06 审计 #6，登记不修）**：目录内条目远端**未下发**
+     * 档位（`reasoning_efforts: []` 会被 `parseLoomyRemoteModels` 省略键）⇒ 不声明
+     * ⇒ 用户持久化过的档位仍会被 dsh-llm 硬抛（与本 PR 报障同型但**入口不同**：
+     * 报障是目录外 id，这里是目录内无档位条目 —— 且仅当该 id 也不在兜底表时）。
+     * 刻意**不**在这里回退产品级五档：远端对目录内条目的逐模型声明是优先事实，
+     * 空档位可能是服务端刻意的（「全部 chat 模型逐字相同」只是快照，2026-11-06）。
+     * wire 侧白名单已与声明同源（`stream()`），故该形态下两侧一致地「不声明也不发」。
      */
     reasoningFor(entry, fallback) {
         // 远端优先；远端整体失败时用兜底表（两者字段同名同形）。
         const efforts = entry?.efforts ?? fallback?.efforts;
-        if (efforts === undefined || efforts.length === 0)
-            return undefined;
-        // ⚠️ **默认档用本插件自己的「高」，不采信远端的 `default_reasoning_effort`**（用户要求）。
-        // 依据：远端声明的是 `low`，而 DSH 的 `effectiveEffort` 直接取 `defaultEffort`
-        // （`dsh-client-ui-model-selection`：`state.current?.reasoningEffort ?? reasoning?.defaultEffort`），
-        // 即「用户没选时发哪个档」完全由这里决定 —— 沿用 low 会让默认思考偏浅。
-        const defaultEffort = LOOMY_PREFERRED_DEFAULT_EFFORT;
-        const hasDefault = efforts.includes(defaultEffort);
-        return {
-            efforts: efforts.map((id) => ({
-                id: ReasoningEffortId(id),
-                // 未登记的中文名回退到 id 本身（新档位上线时不至于空白）。
-                name: LOOMY_EFFORT_NAMES[id] ?? id,
-            })),
-            ...hasDefault ? { defaultEffort: ReasoningEffortId(defaultEffort) } : {},
-        };
+        return reasoningFromEfforts(efforts);
     }
     /**
      * 探测退避表（`modelId` → 退避到期时刻）。
@@ -743,7 +968,7 @@ export class LoomyAdapter extends LlmAdapter {
         //
         // ⚠️ **必须把模型 id 传给选号器**：Loomy 的选号要先按「该模型是否受限」
         // 过滤账号（限流按模型记），再按余额分档。传空串会让模型级限流失效。
-        let credential = await this.options.resolveCredential(options.model);
+        let credential = await this.options.resolveCredential(options.model, options.sessionId);
         if (credential === undefined || isLoomyExpired(credential)) {
             // ⚠️⚠️ 探测失败**只有一种**是终态：凭据确实失效（`RefreshTokenExpiredError`）。
             // 其余（网络超时、上游 5xx、`系统内部错误` 这类业务错误、非 JSON 响应）
@@ -798,7 +1023,7 @@ export class LoomyAdapter extends LlmAdapter {
                     this.options.warn?.(`[loomy] 凭据探测失败（非终态，继续使用现有凭据，${LOOMY_PROBE_BACKOFF_MS / 1000} 秒内不再探测）：${error instanceof Error ? error.message : String(error)}`);
                 }
             }
-            credential = await this.options.resolveCredential(options.model);
+            credential = await this.options.resolveCredential(options.model, options.sessionId);
         }
         if (credential === undefined || credential.access_token.length === 0) {
             throw new LlmError('loomy: no usable credential; log in first', 'MISSING_CREDENTIAL');
@@ -841,8 +1066,31 @@ export class LoomyAdapter extends LlmAdapter {
          * —— 服务端对未知字段静默忽略（与「无效模型名回退默认模型」同一模式）。
          * 故这里的字段名依据是**远端自己的命名**，而非「试出来能通」。
          */
-        const effortsForModel = (await this.loadModels()).find((m) => m.id === options.model)?.efforts
-            ?? this.fallbackIndex.get(options.model)?.efforts;
+        /**
+         * ⚠️⚠️ wire 白名单与 `resolveModel` 的声明**同源**（2026-11-06 审计 #9 修复）。
+         *
+         * 修复前白名单只查「目录 + 兜底表」（`entry?.efforts ?? fallback?.efforts`），
+         * 目录外 id ⇒ `undefined` ⇒ `reasoning_effort` **静默不上行**，而声明面
+         * （`unknownModelReasoning`）恰恰给了目录外 id 五档 —— 同一请求「声明有档、
+         * wire 不发」，用户选的档位蒸发成服务端默认档，零提示（远端失败时表内 id
+         * 能上行、目录外 id 不能，同条件不同结果）。收敛规则与骨架
+         * （`model-catalog.ts` 的 `entry !== undefined ? entry.reasoning : config.unknownModelReasoning?.()`）
+         * 逐分支一致：
+         * - 目录内 → `reasoningFor`（远端优先、兜底表补位，与修复前值不变）；
+         * - 目录外 → `offCatalogReasoning`（产品级五档，与声明面同一函数）。
+         * 目录内条目两侧都**不**回退产品级五档 —— 目录内条目未下发档位时声明与
+         * wire 一致地「不声明也不发」（见 `reasoningFor` 的已知残余登记）。
+         *
+         * ⚠️ `entry` 复用本函数开头图片闸门（`supportsImage`）那一次 `loadModels()`
+         * 的查找结果 —— 同一请求、同一个模型，目录只查一次。
+         */
+        const declaredReasoning = entry !== undefined
+            ? this.reasoningFor(entry, this.fallbackIndex.get(options.model))
+            : offCatalogReasoning();
+        // `String(e.id)`：reasoning.efforts[].id 是 branded `ReasoningEffortId`，
+        // 摊平回 plain string —— 下游 `includes(titlePlan.effort: string)` 与
+        // 修复前的 `string[]` 白名单语义逐字节等价。
+        const effortsForModel = declaredReasoning?.efforts.map((e) => String(e.id));
         /**
          * 会话自动命名（`purpose: 'session-title'`）的思考与预算决策（issue IKKVDH）。
          *
@@ -960,7 +1208,7 @@ export class LoomyAdapter extends LlmAdapter {
                 this.options.warn?.(`[loomy] 401/403 后凭据探测失败（非终态，改走换号）：${error instanceof Error ? error.message : String(error)}`);
             }
             if (!probeFailed) {
-                const refreshed = await this.options.resolveCredential(options.model);
+                const refreshed = await this.options.resolveCredential(options.model, options.sessionId);
                 if (refreshed === undefined || refreshed.access_token.length === 0) {
                     throw new LlmError('loomy: credential expired and refresh failed', 'AUTH', { status: response.status });
                 }
@@ -1045,7 +1293,7 @@ export class LoomyAdapter extends LlmAdapter {
              */
             let failureClass = classifyLoomyFailure(errorText, status);
             const accountPool = this.options.accountPool;
-            if (accountPool && failureClass !== 'other') {
+            if (accountPool && rotatesLoomyAccount(failureClass)) {
                 const tried = new Set();
                 if (activeAccountId)
                     tried.add(activeAccountId);
@@ -1099,12 +1347,30 @@ export class LoomyAdapter extends LlmAdapter {
                     failureClass = classifyLoomyFailure(errorText, status);
                     await markCurrentAccount();
                     if (failureClass === 'other') {
-                        throw new LlmError(`loomy: ${errorDetail(errorText)}`, httpErrorCode(status), { status });
+                        // ⚠️ 附上游追踪头（IKXQMQ）：此前一个响应头都没读，上游把码放头里就永远看不到。
+                        throw new LlmError(`loomy: ${errorDetail(errorText)}${loomyTraceHeadersOf(response.headers)}`, httpErrorCode(status), { status });
                     }
                 }
-                throw new LlmError(`loomy: 模型 ${options.model} 所有账号均不可用（${errorDetail(errorText)}）`, failureClass === 'rate' ? 'RATE_LIMIT'
+                throw new LlmError(`loomy: 模型 ${options.model} 所有账号均不可用（${errorDetail(errorText)}）${loomyTraceHeadersOf(response.headers)}`, failureClass === 'rate' ? 'RATE_LIMIT'
                     : failureClass === 'auth' ? 'AUTH'
-                        : 'QUOTA_EXCEEDED', { status });
+                        /**
+                         * ⚠️ **上游故障用 `UPSTREAM` 而不是 `SERVER`**（2026-11-21 真机取证）。
+                         *
+                         * 宿主的 `DEFAULT_RETRYABLE_CODES` 实测为
+                         * `[EMPTY_RESPONSE, 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT']`
+                         * —— **`SERVER` 在里面**，所以抛 `SERVER` 会被 `llm-retry`
+                         * 用同一个号退避重试 5 次（报障者实测 `0.5s → 1.0s → 2.1s → 4.1s → 8.6s`，
+                         * 单会话 51 次调用里触发 23 次、prompt 24.5 万 tokens）。
+                         *
+                         * `UPSTREAM` **不在**该集合里 ⇒ 抛它则宿主**不重试**。
+                         * 这一格同时解决三件事：
+                         * ① 不再白重试 5 次（每轮从 6 发降到 **1 发**）；
+                         * ② 归因属实（不是 `QUOTA_EXCEEDED` 那个「额度已用尽」的假原因）；
+                         * ③ **不会**被 `classifyRateLimitFailure` 判成 quota ⇒ 不会在 1 小时
+                         *    后被 rate-limit-resume 自动续跑（反向审计指出的连带缺陷）。
+                         */
+                        : failureClass === 'upstream' ? 'UPSTREAM'
+                            : 'QUOTA_EXCEEDED', { status });
             }
             throw new LlmError(`loomy: ${errorDetail(errorText)}`, httpErrorCode(status), { status });
         }

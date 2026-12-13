@@ -60,8 +60,13 @@ export declare const AUTO_CHOICE_TTL_MS = 60000;
  *
  * 其余 provider（qoder / trae / cline / …）结构上留好接口但不接入：它们没有跨账号
  * 的到期余额探测端点，接进来只能算成 Infinity 永远垫底，不如先不放。
+ *
+ * ⚠️ `marvis` 2026-11-10 集成审计 Minor 4 补入：它的钱包就是跨账号的到期余额
+ * 探测端点（`aggregate-expiry.ts` 的 `marvisExpiry`），完全满足本表的纳入
+ * 标准。不接入时它**永不**被 auto 选中，而日志里一个字都没有 —— 用户只会
+ * 发现「auto 从来不用那个有 1000 万额度的号」。
  */
-export declare const AUTO_PROVIDERS: readonly ["codearts", "loomy", "zcode", "buddy", "workbuddy"];
+export declare const AUTO_PROVIDERS: readonly ["codearts", "loomy", "zcode", "buddy", "workbuddy", "marvis"];
 /** 一次选型的结果：目标 provider + 目标模型 id。 */
 interface AutoChoice {
     provider: string;
@@ -327,14 +332,6 @@ export declare class AutoAdapter extends LlmAdapter {
      * ⚠️ 必须同时要求零输出 —— 有输出的 `max-tokens` 是「正常答到半截撞了输出
      * 上限」，那时换目标会**丢掉已产出的正文**（与 `aggregate-adapter.ts` 的
      * 「已吐内容就不许切换」是同一个安全方向）。
-     *
-     * ⚠️ **已透出帧的处理**：零输出意味着 `textDelta` 从未出现，而
-     * `block-start` 只在有内容时才发（`openai-compat.ts`）⇒ 这一轮唯一
-     * 可能已透出的只有 `usage` 帧，而它对 `BlockAssembler` 是**覆盖式**赋值
-     * ⇒ 重发安全。故这里**不必缓冲整个流**（那会把透传改成带前瞻的缓冲，属更大的
-     * 改动面，与 `aggregate-adapter.ts` 里「延迟 block-start」那条已知代价同类）。
-     * 一旦某天有适配器在零内容时也发 `block-start`，本条注释的前提即失效 ——
-     * 那时必须先缓冲再改道。
      */
     private dispatch;
     /**

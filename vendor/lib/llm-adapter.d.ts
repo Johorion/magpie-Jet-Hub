@@ -1,9 +1,10 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { CredentialRef } from '@deepseek-ai/dsh-credentials';
 import { LlmAdapter } from '@deepseek-ai/dsh-llm';
-import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm';
+import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, ResolvedRetryPolicy, StreamChunk } from '@deepseek-ai/dsh-llm';
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import { AccountPool } from './account-pool.js';
+import { type RemoteModel } from './models.js';
 import { serializeMessages } from './openai-compat.js';
 /**
  * 重新导出共享的 `serializeMessages`（**只为了让既有调用方与测试的导入路径不变**）。
@@ -19,6 +20,53 @@ export { serializeMessages };
 import type { CodeArtsCredential } from './types.js';
 import { codeartsAcceptsImage, codeartsVisionModel } from './codearts-vision.js';
 export declare const CHAT_API_BASE = "https://snap-access.cn-north-4.myhuaweicloud.com/api/v2";
+/**
+ * CodeArts 推理请求的 `User-Agent` —— **必须是官方客户端的身份**。
+ *
+ * ## ⚠️⚠️ 为什么不能沿用宿主的 `attributionHeaders()`（2026-11-05 真机实测）
+ *
+ * 宿主的 `attributionHeaders()` 恒发
+ * `deepseek-harness/<ver> (+https://github.com/deepseek-ai/deepseek-harness)`，
+ * 而**华为 WAF 按这个前缀拒发**：报文
+ * `403 {"error_code":"TM.00000001","error_msg":"网络繁忙，请稍后重试"}`，
+ * 响应头带 `server: CW` / `set-cookie: HWWAFSESID=…`（WAF 侧，不是 APIG）。
+ *
+ * ⚠️ **症状极具误导性**：403 落到 {@link httpErrorCode} 的 `AUTH` 分支 ⇒ 客户端
+ * 把整条 message 换成「**API 密钥无效**」（`dsh-client-ui-chat` 的
+ * `message.failure.auth`）⇒ 用户以为凭据坏了去重新登录，而凭据**完全有效**。
+ * 且 `isAuthError` 对 403 恒真 ⇒ 每次失败还**白跑一次凭据续期**（CodeArts 的
+ * `refresh_token` 是**一次性轮换**的，见 `tests/e2e/codearts-credential.ts` 的
+ * 注释 ⇒ 这不是无害副作用）。
+ *
+ * ## 实测对照（同一账号、同一份签名、逐字节相同的 body，只改 UA）
+ *
+ * | `User-Agent` | 结果 |
+ * |---|---|
+ * | `deepseek-harness/0.2.1-rc.2 (+https://…)` | **403 TM.00000001** |
+ * | `deepseek-harness/0.2.1`（无 url 段） | **403 TM.00000001** |
+ * | `deepseek-harness`（无 `/版本`） | 200 |
+ * | `deepseek-harness-x/1.0` / `DEEPSEEK-HARNESS/1.0` | 200 |
+ * | `VSCode/1.95.3` / `Mozilla/5.0 …` / `curl/8.4.0` | 200 |
+ * | `claude-code` / `opencode` / `cline` | 200（**不是**「拦所有 AI 客户端」） |
+ *
+ * ⇒ 拒发判据是**大小写敏感的前缀 `deepseek-harness/`**（4 个账号全部一致，
+ * 交替顺序 3 轮可复现）。故本家必须显式覆盖该头。
+ *
+ * ## 取值 = 官方 IDE 的身份（不是随手编一个能过的值）
+ *
+ * `codearts/1.0.0-1147257973136832` 逐字取自本机 CodeArts Agent 内核进程的
+ * 启动参数（`~/.codeartsdoer/codearts-data/log/kernel_error_*.log`：
+ * `Args: "…AgentKernel_Vscode_….exe" "--user-agent=codearts/1.0.0-1147257973136832"`）
+ * ⇒ 与真实客户端同形。终值部分只影响指纹相似度（WAF 只拒 `deepseek-harness/`）。
+ *
+ * ⚠️ UA **不参与** SDK-HMAC-SHA256 签名（`signRequestHuawei` 只签
+ * `host` / `x-sdk-date` / `x-sdk-content-sha256` / `x-security-token` /
+ * `content-type` / 显式传入的 `extraHeaders`）⇒ 覆盖它**不会**打破验签。
+ * ⚠️ 覆盖只作用于**推理**路径：目录（`fetchSignedGet`）/ 积分 / 签到路径
+ * **不显式设置** UA —— 实测 Node 的 `fetch` 会补 `user-agent: node`（本机验证），
+ * 而 WAF 只拒 `deepseek-harness/` 前缀 ⇒ 那三条腿本来就过 WAF，无需改动。
+ */
+export declare const CODEARTS_USER_AGENT = "codearts/1.0.0-1147257973136832";
 /**
  * codearts 的 provider id。
  *
@@ -90,6 +138,68 @@ export declare const CODEARTS_REASONING_EFFORTS: readonly {
  * 与 `trae-adapter.ts` 是既有问题，本次只修这一处新增注释）。
  */
 export declare const CODEARTS_DEFAULT_EFFORT = "on";
+/**
+ * 该模型的**声明档位表**（强度序：弱 → 强）。
+ *
+ * ## ⚠️⚠️ 必须保留 `off` / `on` 两个旧 id（issue #145 第 1 条注意事项）
+ *
+ * `dsh-agent-default-model` 把 `reasoningEffort` **持久化在 Config 里**、会话 header
+ * 也会存。而 `dsh-llm` 的 `resolveCallWithInfo()` 对**显式请求的档位严格校验**：
+ * 不在声明列表里就抛 `UNSUPPORTED_REASONING_EFFORT` —— 那是**整轮对话直接失败**，
+ * 不是降级。**删掉这两个 id 会打死所有存过它们的用户。**
+ *
+ * ⇒ 保留成**别名**：`off` = 最弱（按 `shutBy` 尽量真关），`on` = 最强（`max`）。
+ *   位置仍是强度序 ⇒ `off` 在最左、`on` 在最右。
+ *
+ * ⚠️ **`on` 落在最右**还有一层作用：`dsh-agent-default-model` 的
+ * `strongestDeclaredEffort` 会取「声明里最强的那一档」⇒ 默认自动落到 `max`。
+ *   这也是为什么本修复**不需要**单独调 `CODEARTS_DEFAULT_EFFORT`。
+ *
+ * ⚠️ **未登记的模型（`kimi-*` / `openpangu-*` / 手填 id）保持原来的两档** ——
+ *   它们**不校验** `reasoning_effort`，任何枚举都是推测；宁可不给，也不编。
+ */
+export declare function codeartsEffortsFor(modelId: string): readonly {
+    id: ReturnType<typeof ReasoningEffortId>;
+    name: string;
+}[];
+/**
+ * 出站时该模型**实际要发的思考字段**（issue #145 的修法核心）。
+ *
+ * ## 判据（三个分支，**两个字段只发一个，绝不并**）
+ *
+ * | 用户选的 | `shutBy` | 发什么 |
+ * |---|---|---|
+ * | `off` | `enable_thinking_false` | `enable_thinking: false` |
+ * | `off` | `reasoning_effort_none` | `reasoning_effort: 'none'` |
+ * | `off` | `cannot_shut` | `reasoning_effort: <最弱档>`（**如实降级**）|
+ * | 其他档 / `on` | — | `reasoning_effort: <该档>`（`on` ⇒ 最强）|
+ *
+ * ⚠️⚠️ **绝不并发两个字段**：`reasoning_effort: 'max'` + `enable_thinking: true`
+ * 谁赢**上游没定义**，那会让「档位不生效」变成更难查的问题（issue 第 3 条）。
+ *
+ * ⚠️ **不再发 `enable_thinking: true`**：作者实测它是**削弱开关**而不是开启开关 ——
+ * `glm-5.3` 用 `true` 是 **37** reasoning_tokens，而**不发该字段是 239**（比值 0.15）；
+ * `GLM-5.2` 是 470 vs 685。旧的 `on` 档因此**削弱**了思考。
+ */
+export declare function codeartsThinkingFields(modelId: string, requestedEffort: string | undefined): Record<string, unknown>;
+/** 该模型在本进程内是否已被「补头成功」证明过要带 `maas_type: benefit`。 */
+export declare function codeArtsBenefitLearnedFor(model: string): boolean;
+/** 记下「该模型补头后成功」；只由成功路径调用。 */
+export declare function markCodeArtsBenefitLearned(model: string): void;
+/** 清空学习集合（仅供单测隔离）。 */
+export declare function resetCodeArtsBenefitLearned(): void;
+/**
+ * 领取福利（跨请求去重版）。返回 `claimCodeArtsBenefit` 的原字符串。
+ *
+ * ⚠️ 去重窗口内**复用同一个 Promise**，因此并发的三条请求只会真正发一次写请求。
+ * ⚠️ 失败结果也复用（避免「失败 → 立刻重试」放大写请求）；窗口过了才重新领。
+ */
+export declare function claimCodeArtsBenefitShared(credential: CodeArtsCredential, fetcher: typeof fetch, options?: {
+    signal?: AbortSignal;
+}): Promise<string>;
+/** 清空领取去重表（仅供单测隔离）。 */
+export declare function resetCodeArtsBenefitClaimFlight(): void;
+export declare const DEFAULT_MODELS: readonly string[];
 /**
  * 本表查不到时**必须**给的那个窗口（`undefined` 在本家是不可接受的）。
  *
@@ -165,14 +275,21 @@ export declare function codeartsContextWindow(modelId: string): number;
 export declare function codeartsRateSuffix(display: string): string | undefined;
 export interface CodeArtsAdapterOptions {
     credentialRef: CredentialRef;
-    resolveCredential: () => Promise<CodeArtsCredential | undefined>;
+    /**
+     * ⚠️⚠️ **第二参 `sessionId` 是「轮换起点」的作用域键**（PR #59 正向审计 P1-b）。
+     *
+     * 适配器必须把 `GenerateOptions.sessionId` 透传进来，否则选号层的
+     * `preferredRotationFor(provider, sessionId)` 永远拿到 `undefined` ⇒
+     * 面板上选好的起点**完全不生效**（且零报错、tsc 也不报 —— 函数参数逆变，
+     * 签名少一个参数在 TypeScript 里是合法的）。
+     *
+     * 同一个坑在同仓 10 个适配器上已经踩过一轮（`rotation-session-id-wiring.spec.ts`
+     * 的 `ADAPTERS` 守着它们）；codearts 原先不在那张表里，故结构性看不见。
+     */
+    resolveCredential: (modelId?: string, sessionId?: string) => Promise<CodeArtsCredential | undefined>;
     refresh: () => Promise<void>;
     /** 动态拉取远端模型列表；失败时调用方回退到静态列表。 */
-    fetchRemoteModels?: () => Promise<Array<{
-        id: string;
-        name: string;
-        rateLabel?: string;
-    }>>;
+    fetchRemoteModels?: () => Promise<RemoteModel[]>;
     /**
      * 最近一次目录拉取的**各来源成败**（issue IKJVTF，审计 I3）。
      *
@@ -381,6 +498,33 @@ export interface CodeArtsQueueStatus {
     readonly queuePosition: number;
     readonly message: string;
 }
+/** 错误体是否为「网关按客户端标识拒发」（`TM.00000001`）。 */
+export declare function isGatewayBusyError(body: string): boolean;
+/** 错误体是否为「账号级并发上限」（`TM.00001041`）。 */
+export declare function isConcurrencyLimitError(body: string): boolean;
+/** 错误体是否为「模型未在本租户开通」（`TM.000010051`，见常量注释的取证强度）。 */
+export declare function isTenantNotEnabledError(body: string): boolean;
+/**
+ * 「网关按客户端标识拒发」给用户看的完整说明。
+ *
+ * ⚠️ 三条措辞不可省：
+ * 1. **不是凭据问题**（否则用户去重登，白费一轮）；
+ * 2. **重试无效**（同 UA 重试恒 403 —— 这是它与并发上限的**本质区别**；
+ *    映射成 `RATE_LIMIT` 会让宿主白退避重试 5 次，每次都打上游一次 403）；
+ * 3. **本插件已发官方 IDE UA**（告诉用户「这是上游策略、不是你没配好」，
+ *    并给出可执行的下一步：升级插件 / 贴日志）。
+ */
+export declare function codeartsGatewayBusyMessage(model: string, requestId?: string): string;
+/**
+ * 账号级并发上限给用户看的完整说明。
+ *
+ * ⚠️ 措辞必须交代三件事（缺一件用户就会走错方向）：不是密钥问题 / 上限是 3 /
+ * 等一会儿会自己好（或换账号立即解除）。
+ * ⚠️ 刻意**不写死秒数**：实测槽位释放是变长的（等 60s 恢复，但没有公开的确切时长）。
+ */
+export declare function codeartsConcurrencyLimitMessage(model: string): string;
+/** 「模型未在本租户开通」给用户看的说明（出路是换模型/换账号，不是重试）。 */
+export declare function codeartsTenantNotEnabledMessage(model: string): string;
 /**
  * 判断 SSE 流内返回的 error_code 是否属于**可重试**的排队/限流错误。
  *
@@ -444,8 +588,82 @@ export declare function isSseQueueErrorCode(code: string): boolean;
  *
  * 文案兜底（`insufficient quota`）不可省：万一上游换了码值，序列化后的
  * detail 文本仍能命中 —— 与 `zcode` / `qoder` 的既有做法一致。
+ *
+ * ## ⚠️⚠️ 2026-11-15：`4291` 只覆盖 benefit 通道，**账号积分耗尽走 `TM.00001050`**
+ *
+ * 真实报障「一个账号的积分用完后竟然不会切换账号」的**根因就是这里**：
+ * 积分耗尽回的是 `HTTP 400 {"error_code":"TM.00001050","error_msg":"您的积分已耗尽…"}`，
+ * 而旧的这两条腿对它**零命中** ⇒ 报文落进通用 4xx 分支 ⇒ 既不写
+ * `modelRateLimits`、也不调 `getAvailableAccount` ⇒ 换号整块静默失效
+ * （实测 `state.json` 里 codearts 两个账号**连 `modelRateLimits` 键都没有**）。
+ *
+ * 补的三条腿各有分工，**每条都有独立用例**（`codearts-credit-exhausted-rotation.spec.ts`
+ * 用一个 `it.each` 分别只喂 `code`、只喂 `message`、只喂中文文案 —— 审计指出
+ * 原先只有「组合输入」的用例，两条码值腿各自删掉都 6/6 全绿）：
+ *
+ * | 通道 | `code` 入参 | `message` 入参 | 由哪条腿命中 |
+ * |---|---|---|---|
+ * | SSE（200 首帧） | `data.error_code`（`TM.00001050`） | `data.error_msg` | `hasBusinessCode(code)` |
+ * | HTTP 4xx | `errorDetailForClassify(body)`（**可能为空串**） | 报文全文 | `hasBusinessCode(message)` |
+ * | 上游改码值 | 任意 | 中文文案 | `CREDIT_EXHAUSTED_PATTERN` |
+ *
+ * ⚠️ 码值腿**必须**走 {@link hasBusinessCode} 的数字边界：`TM.00001050` 与
+ * `TM.000010051`（「无权调用该模型」）**共享 9 字符词干 `TM.000010`** 后分叉，
+ * 两者实测在同一批请求里同时出现（同一账号 `glm-5.2` 回 `1051`、`glm-5.3`
+ * 回 `1050`）。按词干匹配会把「无权限」判成「没钱」⇒ 对一个**永远不会有积分**
+ * 的模型把整池账号轮一遍并全部沉底 ⇒ 比不换号更糟。
+ *
+ * ⚠️ 文案腿刻意复用共享常量 {@link CREDIT_EXHAUSTED_PATTERN}（它已认识
+ * 「积分已耗尽 / 额度用尽 / 余额不足」，2026-11-15 node 实测确认），
+ * **不在这里另写第二份中文正则** —— 两份同义判据必然漂移。
  */
 export declare function isSseQuotaExhaustedErrorCode(code: string, message: string): boolean;
+/**
+ * 错误体是否命中「benefit **免费额度**用尽」这条腿（2026-10-02 取证）。
+ *
+ * 单独成函数而不内联，是因为**文案分流要以它为先手**：上游可能发出一份
+ * 同时含 `InferHub.4291.200` 与英文 `quota exhausted` 的报文，而
+ * {@link CREDIT_EXHAUSTED_PATTERN} 认得 `quota exhausted` —— 那样两族会同时命中。
+ * 此时必须判成 benefit（码值比散文可信），否则用户会看到「去充值」而其实
+ * 等一天就恢复了。
+ */
+export declare function isBenefitQuotaExhausted(code: string, message: string): boolean;
+/**
+ * 错误体是否命中「**账号积分**耗尽」这条腿（而不是 benefit 免费额度）。
+ *
+ * ## 为什么必须与 {@link isSseQuotaExhaustedErrorCode} 分开
+ *
+ * 两者都表示「额度没了、要换号」，但**给用户的话完全不同**：
+ *
+ * | 条件 | 真实出路 | 说错话的后果 |
+ * |---|---|---|
+ * | benefit 免费额度用尽 | 等 UTC+8 次日重置（或换号） | —— |
+ * | **账号积分**耗尽 | **去 CodeArts 充值 / 领积分**（不会自己回来） | 让用户干等一整天，而额度永远不回来 |
+ *
+ * 2026-11-01 那次修复把新码接进换号分支后，文案仍然走
+ * {@link codeartsQuotaExhaustedMessage}（正文逐字写「免费额度（benefit）已用尽，
+ * 预计…后重置」）—— 对积分耗尽**是错的**，违反本仓库「文案本身就是出路」红线。
+ *
+ * ## 判据
+ *
+ * 只有「积分族」的三条腿算：两个码值腿 + 中文/英文文案腿。
+ * benefit 的 `4291` 与 `insufficient quota` **刻意不算**。
+ *
+ * ⚠️ 纯文案腿**先排除 benefit 缺失报文**（`InferHub.4004.200`）：那种报文该走
+ * 「去头重试一次」，不是「换号」。若上游把 benefit 缺失也改成中文措辞
+ *（如「免费额度已用尽」），`CREDIT_EXHAUSTED_PATTERN` 会命中 —— 那时会把
+ * 一次本来能自愈的请求误判成「没钱」并轮完整池。这条豁免是审计点出来的
+ * **顺序风险**，今天不可达（benefit 报文实测只带英文/码值），但加到这里是零成本的。
+ */
+export declare function isCreditExhaustedQuota(code: string, message: string): boolean;
+/**
+ * 「**账号积分**已耗尽」的用户可见文案。
+ *
+ * 与 {@link codeartsQuotaExhaustedMessage} 的**唯一区别**：**不承诺任何重置时刻**。
+ * 积分是充值 / 活动领来的，用完不会自己回来 —— 写「预计 N 后重置」等于告诉用户
+ * 在等一个永不到来的时刻。
+ */
+export declare function codeartsCreditExhaustedMessage(model: string): string;
 /**
  * HTTP **4xx** 报文里是否表示「该账号没有 benefit（免费额度）包」。
  *
@@ -478,6 +696,13 @@ export declare function isSseQuotaExhaustedErrorCode(code: string, message: stri
  * `error_code`），这正是上面那条注释记录的教训。
  */
 export declare function isBenefitNotFoundBody(body: string): boolean;
+/**
+ * 错误体是否是「该模型只按 benefit 通道注册」（`InferHub.002002009.404`）。
+ *
+ * 与 {@link isBenefitNotFoundBody} 互为镜像：一个说「该带头却没带」，
+ * 一个说「不该带却带了」。判据同样按**实测全等**，不放松成前缀。
+ */
+export declare function isModelNotRegisteredBody(body: string): boolean;
 /**
  * 从错误体提取可分类的 detail 文本（OpenAI 风格 error 或 CodeArts error_code/error_msg）。
  *
@@ -677,6 +902,21 @@ export declare function proxyResignRefusalFailure(body: string): {
 /** 兼容 OpenAI 格式的 CodeArts 模型适配器，使用华为请求签名。 */
 export declare class CodeArtsAdapter extends LlmAdapter {
     private readonly options;
+    /**
+     * 声明宿主级重试策略（issue #21）。
+     *
+     * CodeArts 的失败面里 `TRANSPORT` / `TIMEOUT` / `EMPTY_RESPONSE` / `SERVER`
+     * 都是**瞬态**（网关抖动、长上下文偶发空响应），交给宿主按指数退避重试，
+     * 而不是把一次抖动直接抛给用户（长任务被迫手动重跑）。
+     *
+     * ⚠️ **必须显式保留 `RATE_LIMIT`**：不声明策略时宿主 fallback 的默认集合
+     * 含它（TPM/并发 429 是瞬态，退避后大概率可过）；一旦声明就**替换**默认集，
+     * 漏掉它会让 429 从「重试 5 次」变成「立即失败」——这是无意的收窄。
+     *
+     * ⚠️ 不动 `AUTH` / `QUOTA` / `INVALID_REQUEST`：这些重试只会白烧账号。
+     * ⚠️ 只对自己这一路 provider 生效；未注册的 provider 返回 undefined。
+     */
+    providerRetryPolicy(provider: string): ResolvedRetryPolicy | undefined;
     private readonly fetchImpl;
     private readonly chatId;
     private readonly sessionId;
@@ -698,6 +938,70 @@ export declare class CodeArtsAdapter extends LlmAdapter {
     providerInfo(provider: string): LlmProviderInfo;
     /** 动态模型缓存（首次 listModels 成功后填充）。 */
     private remoteModels;
+    /**
+     * ★★★ **本进程内最后一次成功拉到的目录**（2026-11-22，方案 B）。
+     *
+     * 为什么需要它：用户要求「直接走远端，不用本地兜底列表」⇒
+     * `remoteModels` 在远端还没拉到时是 `undefined`，而 **`syncCatalogEntries()`
+     * 是同步方法**（`listAllModels` 的契约，设置页在渲染路径上调它、不能 await）
+     * ⇒ 若那时返回 `[]`，`provider.status` 的 `total=0` 会让设置页把整个 provider
+     * **误显示为「已关闭」**（`closed = total > 0 && disabled === total`）。
+     *
+     * ⚠️ 它**不是静态表**：内容来自**上一次真实远端读取**，只是把那一份留着给同步路径用。
+     */
+    private lastRemoteSnapshot;
+    /**
+     * ★★★ **跨进程快照**（磁盘，方案 B 的第二级）。
+     *
+     * 复用 PR #135 已有的 `src/model-catalog-cache.ts`（`readCatalogCache` 是**同步**的，
+     * 实测读盘 + parse 1~5ms）。重启后第一次打开设置页时 `remoteModels` 还没拉到，
+     * 但磁盘上有**上次进程真实拉到的那份目录** ⇒ 设置页立刻正确，不必等网络。
+     *
+     * ⚠️ 只缓存**首次读盘结果**：`readCatalogCache` 每次调用都是同步 IO，
+     * 放在渲染路径上反复读会让设置页抖（本仓既有教训：`listModels` 的同步 IO 预算）。
+     */
+    private diskCatalogSnapshot;
+    private diskCatalogSnapshotRead;
+    /**
+     * AgentCenter 动态窗口表（**独立于目录可见性**）。
+     *
+     * ⚠️⚠️ **为什么必须与目录解耦**（2026-10-30 四路审计 P3 D6 定案）：
+     * `src/model-catalog.ts` 的 `unknownModelContextWindow` 调用点**只在
+     * `entry === undefined`（模型不在目录里）时**才走；而旧实现查的是
+     * `this.remoteModels` —— 可 `catalogEntries()` 正是由 `this.remoteModels`
+     * 映射而来 ⇒ **「在 remoteModels 里」⟺「在目录里」** ⇒ 动态腿在
+     * 「手填模型 id」场景**基本不可达**（实测唯一例外是 VL 模型，而 VL 走
+     * `analyzeImage` 那条路**根本不需要窗口** ⇒ 实际收益 ≈ 0）。
+     *
+     * ⇒ 这张表只装「AgentCenter 下发的窗口」，**与目录可见性无关**：
+     * 任何 id 只要 AgentCenter 给过窗口，就能查到正确分母。
+     *
+     * ⚠️ 键用**原始 id**（不做 `normalizeModelId` 归一）—— 与
+     * `src/models.ts` 的 `seen` 键口径一致（归一会把 `deepseek-v4.1-flash` 与
+     * `deepseek-v4.1-flash-1017` 并成一条，那是**两个不同模型**）。
+     */
+    private remoteContextWindows;
+    /**
+     * 「只作窗口源」的模型 id 集合（**独立于目录**）。
+     *
+     * ⚠️⚠️ **必须是独立集合，不能只看条目的 `windowOnly` 属性**
+     * （2026-10-30 第二轮审计 P1 N-1 修）：原先只看属性 ⇒ **只在「远端拉取
+     * 成功」时生效** ⇒ 冷缓存（首启 / 远端失败 / 上游抖动）走 `DEFAULT_MODELS`
+     * 兜底 ⇒ 那些条目**没有** `windowOnly` 属性 ⇒ `kimi-k3` 以**裸名**进目录
+     * ⇒ `priceFactorFromName('kimi-k3')` = `Infinity` ⇒ 聚合里 codearts 恒排
+     * 最后 ⇒ 第一轮 P1-2 的症状**原样复发**（实测）。
+     *
+     * ⇒ 这里在**远端拉到窗口源条目时**记下它们的 id ⇒ 之后**冷缓存也记得**
+     * ⇒ 两条路径口径一致。
+     */
+    private windowOnlyIds;
+    /**
+     * AgentCenter 动态窗口优先查（2026-10-29 接入；2026-10-30 改为查独立表）。
+     *
+     * ⚠️ 查**表**（O(1)）而不是扫数组：旧实现是线性 `find`，且因与目录耦合
+     * 而基本走不到；改成表之后它才真的会被调用（手填 id 场景）。
+     */
+    private remoteContextWindowOf;
     /**
      * 已落缓存的目录是否**所有来源都取全**（issue IKJVTF，审计 I3）。
      *
@@ -783,6 +1087,35 @@ export declare class CodeArtsAdapter extends LlmAdapter {
      */
     private catalogEntries;
     /**
+     * 一条远端条目**该不该进对话目录**（**两条路径共用**，2026-10-30 第二轮审计 P1 N-2 修）。
+     *
+     * ⚠️⚠️ **必须共用**（实测踩到）：`catalogEntries()`（异步，给 `listModels` /
+     * `resolveModel` 用）与 `syncCatalogEntries()`（同步，给 `listAllModels` 用）
+     * **原本各写一遍** ⇒ 守卫只覆盖了异步那条 ⇒ 变异「删掉同步那条的过滤」
+     * ⇒ **全量 11476 条用例全绿**（零保护）⇒ 而 `listAllModels()` 是
+     * **Jet Hub 模型开关清单**的数据源（`src/jet-hub-rpc.ts` 的 `fullCatalogIds()`）
+     * ⇒ 窗口源条目会**以裸名**出现在设置页（正是 P1-2 想消灭的形态）。
+     *
+     * ⇒ 现在**一份判据、两条路径共用** ⇒ 不可能再分叉。
+     *
+     * 判据两条：
+     * 1. ⚠️ **窗口源条目不进目录** —— AgentCenter 不下发倍率 ⇒ 进目录就是裸名
+     *    ⇒ `priceFactorFromName` 恒 `Infinity` ⇒ 聚合里 codearts 恒排最后、
+     *    永远不被挑中（静默）。它们的**窗口**仍可用 ——
+     *    见 {@link remoteContextWindows}。
+     *    ⚠️⚠️ **判据是「id 集合」而不是「条目属性」**（2026-10-30 第二轮审计
+     *    P1 N-1 修）：原先只看条目的 `windowOnly` 属性 ⇒ **只在「远端拉取成功」
+     *    时生效** ⇒ 冷缓存（首启 / 远端失败 / 上游抖动）走
+     *    `DEFAULT_MODELS` 兜底 ⇒ 那里的条目**没有** `windowOnly` 属性 ⇒
+     *    `kimi-k3` 以**裸名**进目录 ⇒ 第一轮 P1-2 的症状**原样复发**。
+     *    ⇒ 现在判据是 {@link windowOnlyIds} 这个**独立 id 集合**（远端来时填、
+     *    **冷缓存时也留着**）⇒ 两条路径口径一致。
+     * 2. ⚠️ **VL 多模态不进对话目录**（上下文小、不支持工具调用；当 agent 主模型
+     *    会踩别的坑）。⚠️ 与 `src/models.ts` 的 `parseModelInfo` **同口径**
+     *    （大小写**不敏感**）。
+     */
+    private isVisibleCatalogEntry;
+    /**
      * 同步视图（`listAllModels` 用）。
      *
      * ⚠️ **不能** `await ensureRemoteModels()`（同步契约）—— 读 `remoteModels`
@@ -790,6 +1123,28 @@ export declare class CodeArtsAdapter extends LlmAdapter {
      */
     private syncCatalogEntries;
     listModels(_provider: string): Promise<readonly LlmModelInfo[]>;
+    /**
+     * 「这份 `listAllModels()` **确认**来自远端完整读取」——供 `model.list` 的
+     * 「已下架」判据用（见 `ModelCatalogSource.catalogConfirmedRemote` 的注释）。
+     *
+     * ## 判据（两条腿都必须成立，缺一即 `false`）
+     *
+     * 1. `remoteModels !== undefined` —— 至少成功读到过一次远端目录。
+     *    ⚠️ `syncCatalogEntries()` 在未落地时回退**编译期兜底表**，那是远端目录的
+     *    **子集**（Issue IKJW33 的实测形态）⇒ 不能当「在售集合」。
+     * 2. `remoteComplete === true` —— 接线层经 `catalogComplete` 上报「**两个**
+     *    目录端点都取全」。只有一个端点成功时目录同样是子集。
+     *
+     * ## 保守方向
+     *
+     * 冷启动 / 远端降级 / 残缺时返回 `false` ⇒ `model.list` **放弃**判据、照旧补回
+     * 黑名单条目。代价是可能多留一个「点开会 404」的幽灵条目；反向的代价是用户在售
+     * 模型从设置页**彻底消失且无法重新打开**（不可自愈）⇒ 两害相权取其轻。
+     *
+     * ⚠️ 本方法必须能被 `withDeadModelPruning` 的 Proxy **原样透传**（它有接线守卫：
+     * `dead-model-store.spec.ts` 的「catalogConfirmedRemote 经包装后仍可调用」）。
+     */
+    catalogConfirmedRemote(): boolean;
     resolveModel(provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo>;
     prepareCall(provider: string, model: string, signal?: AbortSignal): Promise<{
         model: LlmResolvedModelInfo;

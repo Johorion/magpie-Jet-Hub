@@ -34,8 +34,11 @@
  *   大小写不敏感匹配等逻辑。
  */
 import { createHash } from 'node:crypto';
+import { readCacheTokenCount } from './cache-token-count.js';
 import { jwtExpiresAtMs } from './buddy.js';
 import { TRAE_CHANNELS } from './trae-product.js';
+import { sanitizeToolSchema } from './buddy-adapter.js';
+import { randomUUID } from 'node:crypto';
 // ── 端点路径 ──
 /** 对话端点（SOLO 自定义 SSE）。 */
 export const TRAE_CHAT_PATH = '/api/agent/v3/llm_utils_chat';
@@ -112,6 +115,45 @@ export function isTraeRefreshable(credential) {
     return typeof credential.refresh_token === 'string' && credential.refresh_token.length > 0;
 }
 // ── 请求头构造 ──
+/** `uid` 是否为「可用作设备号派生种子」的纯数字账号 ID（实测本机账号为 14~16 位）。 */
+const TRAE_NUMERIC_UID = /^\d{6,}$/;
+/**
+ * SOLO 出站点（对话 / 模型目录）实际应发出的 `X-Device-Id`。
+ *
+ * ## 为什么不再直接用凭据里的 `device_id`
+ *
+ * 现象（GitHub issue #239）：对话恒定回
+ * `event:error {"code":4011,"message":"We're sorry, your requests have exceeded the rate limit…"}`，
+ * 与账号额度、模型、时段都无关。
+ *
+ * 根因是**设备号的形态**，不是身份本身：上游按 `X-Device-Id` 归因设备级限流，
+ * 而凭据里的 `device_id` 是 `openssl rand -hex 16` 的产物（**32 位 hex**）。
+ * 本机 2026-12-11 真机 ABAB（同账号、同模型 `deepseek-v4.1-flash`、
+ * 只换这一个头、同一分钟内交错）实测：
+ *
+ * | 形态 | 结果 |
+ * |---|---|
+ * | 32 hex（凭据原值，另测随机 32hex、16 hex） | **4011**（16/16） |
+ * | 15 位字母 | 4011（2/2） |
+ * | 20 / 17 位纯数字 | 4011（6/6） |
+ * | 12 / 14 / 15 位纯数字 | 通过（8/8、4/4、16/16 SSE `metadata`+`output`） |
+ * | 16 位纯数字 | 通过（3/4，1 次瞬时失败，疑似突发节流） |
+ *
+ * ⇒ 上游接受的是「**纯数字、长度 ≤ 16**」的设备号形态；32 hex 必然被拒。
+ * 这与签到链路早已采用的 15 位数字形态一致（`traeCheckinHeaders`），
+ * 因此这里**复用同一份派生实现**（{@link deriveDeviceId15}，salt `devid`），
+ * 让对话与签到对同一账号拿到**逐字相同**的设备身份 —— 同源也是社区方案的
+ * 核心论据，由 `tests/unit/trae-device-id.spec.ts` 锁死。
+ *
+ * ## 回退
+ *
+ * `uid` 缺失或非纯数字时回退凭据里的 `device_id`（原行为逐字不变），
+ * 绝不派生 `undefined` / 空串。返回值可能为空串，调用方据此**不发**该头。
+ */
+export function resolveSoloDeviceId(credential) {
+    const uid = typeof credential.uid === 'string' ? credential.uid : '';
+    return TRAE_NUMERIC_UID.test(uid) ? deriveDeviceId15(uid) : credential.device_id;
+}
 /**
  * 构造 SOLO 对话/模型列表请求头。
  *
@@ -146,8 +188,11 @@ export function traeSOLOHeaders(credential, product, stream, machineIdGeneration
     if (credential.machine_id.length > 0) {
         headers['X-Machine-Id'] = deriveRotatingMachineId(credential.machine_id, machineIdGeneration);
     }
-    if (credential.device_id.length > 0) {
-        headers['X-Device-Id'] = credential.device_id;
+    // 设备号形态见 {@link resolveSoloDeviceId}：凭据里的 32 hex 会被上游按
+    // 设备级限流拒成 4011，故优先用 uid 派生的 15 位数字（与签到同源）。
+    const deviceId = resolveSoloDeviceId(credential);
+    if (deviceId.length > 0) {
+        headers['X-Device-Id'] = deviceId;
     }
     return headers;
 }
@@ -225,6 +270,11 @@ export function traeCheckinHeaders(credential, product, userId) {
  *
  * 每个账号基于其 user_id 永远得到同一套设备标识，使多账号签到各自携带独立
  * 设备身份，规避服务端"每设备每天一次"配额。
+ *
+ * ⚠️ 现在是**两个链路共用**的同一份实现：签到（{@link traeCheckinHeaders}）与
+ * SOLO 对话/模型目录（{@link resolveSoloDeviceId}）都用它，salt 固定为 `devid`。
+ * 改动 salt 或位数前先读 {@link resolveSoloDeviceId}：那边有真机 ABAB 证据说明
+ * 为什么必须是**纯数字**形态，以及为什么两条链路必须逐字同源。
  */
 function deriveDeviceId15(userId) {
     return seededDigits(15, userId, 'devid');
@@ -731,6 +781,114 @@ export function readActivityDiscount(entry, nowSec = Math.floor(Date.now() / 100
         return undefined;
     return endsAtSec === undefined ? { originalRate: before } : { originalRate: before, endsAtSec };
 }
+/**
+ * 解析 `activity_discount.data.off_peak` —— 闲时折扣的**规则**，不是「此刻的结论」。
+ *
+ * ## 为什么不能并入 `readActivityDiscount`
+ *
+ * 那三条判据（`discount_type !== 'none'`、`before > after`）是**价格腿**对
+ * `current` 的读法，而 `current` 在闲时条目上恒为 `none` + `before === rate`。
+ * 把两支混进一个函数会让「现在多少钱」与「闲时多少钱」共用一个布尔 ——
+ * 正是本仓「一文件两套同义判据」要修的形状。
+ *
+ * ## 判据
+ *
+ * 1. `display_contact_config` 是**一个 JSON 字符串**（与倍率、折扣同一份文档，
+ *    直接读字段永远得到 undefined）；
+ * 2. `activity_discount.enable !== false`（**缺省即启用**）；
+ * 3. 只认 `data.off_peak` 这一支。`member` / `subsidy` **不产出候选**：它们是
+ *    「另一条付费路径的价格对比」，没有「此刻生效」的判据 —— 参考实现同判据，
+ *    且真机上把 member 当折扣画会**凭空多打一折**（`off_peak_member_discount_18_9`
+ *    的两条路是**不叠加**的：会员全天 0.06、免费用户闲时 0.06，写成 0.03 就是说谎）。
+ * 4. `time_windows` 原样带出（含非法项），**换算与丢弃在展示层**
+ *    （`traePromotionCandidate`）—— 两层各判一次会漂移。
+ *
+ * ⚠️ **不读 `features`**：那是参考实现走 SOLO Remote 目录时的第二个载体；
+ * 本家只拉 `batch_get_detail_param`，真机 51 条全部落在
+ * `display_contact_config` 上。为没测到的形态开一条路 = 写死代码。
+ */
+export function readTraeOffPeakDiscount(entry) {
+    const raw = entry.display_contact_config ?? entry.DisplayContactConfig;
+    if (typeof raw !== 'string' || raw.length === 0)
+        return undefined;
+    const config = parseJsonObject(raw);
+    if (config === undefined)
+        return undefined;
+    const discount = config.activity_discount ?? config.ActivityDiscount;
+    const discountRecord = asRecordObject(discount);
+    if (discountRecord === undefined)
+        return undefined;
+    if (readBooleanField(discountRecord, 'enable') === false)
+        return undefined;
+    // ⚠️ 不能写 `readStringField(...) ?? readStringField(...)`：`readStringField` 读不到时
+    // 返回的是**空串**而不是 undefined，`??` 只对 null/undefined 生效 ⇒ 第二个键
+    // **永远走不到**（本 PR 返工时被 `sub_key` 那条用例咬出来，两种写法都实测见过）。
+    const subKeyCamel = readStringField(discountRecord, 'subKey');
+    const subKey = subKeyCamel.length > 0 ? subKeyCamel : readStringField(discountRecord, 'sub_key');
+    // ⚠️ 会员 / 补贴子键是**另一条付费路径**，不是闲时折扣：真机
+    // `off_peak_member_discount_18_9` 的两条路**不叠加**（会员全天 0.06、免费闲时 0.06），
+    // 当折扣并排画会凭空多打一折。文档与模块注释一直这么写，而实现原先**只看
+    // `data.off_peak` 这一支存在与否**、从不看子键 ⇒ 真机 6/32 条会员行照样产候选
+    // （PR #106 对抗审计 P1）。未知子键放行：上游新增形态时宁可多画也不要静默丢。
+    if (subKey !== undefined && /member|subsidy/i.test(subKey))
+        return undefined;
+    const data = asRecordObject(discountRecord.data ?? discountRecord.Data);
+    const offPeak = data === undefined ? undefined : asRecordObject(data.off_peak ?? data.OffPeak);
+    if (offPeak === undefined)
+        return undefined;
+    const before = readNumberField(offPeak, 'before_consumption_rate');
+    const rate = readNumberField(offPeak, 'after_consumption_rate');
+    // 数字闸门：取不到就是**没有这条规则**（不是「0 折」）。
+    if (before === undefined || rate === undefined)
+        return undefined;
+    const windows = [];
+    const rawWindows = offPeak.time_windows;
+    // 「声明过」的判据 = 该键存在**且不是空数组**：
+    //   - 缺键 / `null`    ⇒ 没声明时段（= 全天活动，不警告）；
+    //   - `[]`             ⇒ 上游主动表达「没有时段」，同样算没声明；
+    //   - 非空数组（含元素全读不懂）⇒ 声明了，但可能一条都活不下来；
+    //   - 非数组（字符串 / 对象 / 数字）⇒ 声明了，但编码完全看不懂。
+    // 后两种必须能让展示层判成「不可用」：`windows` 都是 `[]`，光看结果分不出来。
+    const windowsDeclared = Array.isArray(rawWindows)
+        ? rawWindows.length > 0
+        : rawWindows !== undefined && rawWindows !== null;
+    if (Array.isArray(rawWindows)) {
+        for (const item of rawWindows) {
+            const record = asRecordObject(item);
+            if (record === undefined)
+                continue;
+            const startMinute = readNumberField(record, 'start_minute');
+            const endMinute = readNumberField(record, 'end_minute');
+            if (startMinute === undefined || endMinute === undefined)
+                continue;
+            const weekdays = Array.isArray(record.weekdays)
+                ? record.weekdays.filter((day) => typeof day === 'number' && Number.isInteger(day))
+                : undefined;
+            windows.push({
+                startMinute,
+                endMinute,
+                ...weekdays === undefined ? {} : { weekdays },
+            });
+        }
+    }
+    const timeZone = readStringField(offPeak, 'time_zone');
+    const discountPercent = readNumberField(offPeak, 'discount');
+    return {
+        beforeRate: before,
+        rate,
+        ...discountPercent === undefined ? {} : { discountPercent },
+        ...timeZone.length > 0 ? { timeZone } : {},
+        ...subKey === undefined || subKey.length === 0 ? {} : { subKey },
+        windows,
+        windowsDeclared,
+    };
+}
+/** 记录型值的窄化：非对象（含 null 与数组）返回 undefined。 */
+function asRecordObject(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value)
+        ? value
+        : undefined;
+}
 /** 宽松解析 JSON 对象字符串；非对象（数组/标量/非法 JSON）返回 undefined。 */
 function parseJsonObject(raw) {
     try {
@@ -788,6 +946,8 @@ function parseTraeConfigEntry(entry, channel) {
     // 计费：`display_contact_config` 里的倍率与活动折扣（两次 JSON.parse）。
     const creditsRate = readConsumptionRate(entry);
     const discount = readActivityDiscount(entry);
+    // 闲时折扣：与上一条**互不重叠**的两支（见 readTraeOffPeakDiscount 的说明）。
+    const offPeakDiscount = readTraeOffPeakDiscount(entry);
     return {
         id,
         name,
@@ -807,6 +967,7 @@ function parseTraeConfigEntry(entry, channel) {
         ...creditsRate === undefined ? {} : { creditsRate },
         ...discount === undefined ? {} : { originalCreditsRate: discount.originalRate },
         ...discount?.endsAtSec === undefined ? {} : { discountEndsAtSec: discount.endsAtSec },
+        ...offPeakDiscount === undefined ? {} : { offPeakDiscount },
     };
 }
 /**
@@ -1227,12 +1388,29 @@ export function traeMaxModeFields(maxContext, outputMax) {
  *   故必须传入该模型所属通道；缺省回退 {@link TRAE_FUNCTION}。
  * @returns 转换后的 SOLO 请求体
  */
-export function transformToSOLOBody(openaiBody, modelMapping, channel) {
+export function transformToSOLOBody(openaiBody, modelMapping, channel, sessionId) {
     const body = {
         ...openaiBody,
         stream: true,
         function: channel !== undefined && channel.length > 0 ? channel : TRAE_FUNCTION,
     };
+    /**
+     * ⚠️⚠️ **`session_id` 必须出现在请求体里**（GitHub issue #218 ①）。
+     *
+     * 上游对**零费率新用户促销模型**（`_contact_config.new_user_promo.enable: true`）
+     * 要求 body 带 `session_id`，否则对**每个 function** 恒定回
+     * `{"code":2001,"message":"missing new user promo request identity"}`，**永不自愈**。
+     *
+     * ⚠️ 本仓库一直把它放在**请求头** `Vscode-Sessionid` 里 —— 头是头、上游读的是 **body**，
+     * 两者不互相替代（放头里这一条就一直是坏的，而网页端能用，用户只会觉得「插件坏了」）。
+     *
+     * 优先级：**调用方 body 已有 > `options.sessionId` > `randomUUID()`**。
+     * 用 DSH 的会话 id 而不是每次随机，能让同一会话在促销模型上保持连续。
+     */
+    const supplied = typeof body.session_id === 'string' && body.session_id.trim().length > 0
+        ? body.session_id
+        : (typeof sessionId === 'string' && sessionId.trim().length > 0 ? sessionId : undefined);
+    body.session_id = supplied !== undefined ? supplied : randomUUID();
     // ── messages 转换 ──
     const msgs = body.messages;
     if (Array.isArray(msgs)) {
@@ -1358,6 +1536,31 @@ function normalizeToolChoice(body) {
  * SOLO 上游要求 parameters 是 string 类型，OpenAI 标准是 object，
  * 因此须把 parameters 对象序列化为 JSON 字符串。
  */
+/**
+ * ★ **把根级 schema 强制成 `type:'object'`**（GitHub issue #218 ②）。
+ *
+ * 为什么不能只靠 `sanitizeToolSchema`：那份的判据是「**没有任何约束关键字**才补 `type:'object'`」——
+ * 那是给 buddy 用的（它的上游能接受非 object 根级）。而 trae 的上游**只接受 object 根级**，
+ * 于是这两类会漏过去并被 4027 拒：
+ *
+ * | 入参 | sanitize 结果 | trae 上游 |
+ * |---|---|---|
+ * | `{properties:{x}}`（有约束关键字、无 type）| 原样（不补 type）| ❌ 4027 |
+ * | `{type:'array'}` | 补 `items`，仍是 array | ❌ 4027 |
+ *
+ * ⇒ 这里再做一层**根级归一**，并刻意保留 `properties` / `required`
+ * （「兜底」不能把用户/DSH 给的参数定义静默丢掉，否则模型看到的是无参数工具）。
+ */
+function forceObjectSchema(schema) {
+    if (schema.type === 'object') {
+        return schema.properties === undefined ? { ...schema, properties: {} } : schema;
+    }
+    const hasShape = schema.properties !== undefined || schema.required !== undefined;
+    return hasShape
+        ? { ...schema, type: 'object', ...schema.properties === undefined ? { properties: {} } : {} }
+        // 其余（含 `type:'array'` / 标量根级）：根级本来就该是 object，归成空 object schema
+        : { type: 'object', properties: {} };
+}
 function normalizeTools(body) {
     const raw = body.tools;
     if (!Array.isArray(raw) || raw.length === 0)
@@ -1370,10 +1573,23 @@ function normalizeTools(body) {
         const fn = t.function;
         if (fn === undefined)
             continue;
-        const params = fn.parameters;
-        if (typeof params === 'object' && params !== null) {
-            fn.parameters = JSON.stringify(params);
-        }
+        /**
+         * ⚠️⚠️ **必须保证 `parameters` 是 `type:'object'` 的 JSON Schema**（issue #218 ②）。
+         *
+         * 原实现只做 `JSON.stringify`，于是这几种形态都被上游 4027 拒
+         * （`tools.N.function.parameters must be a JSON Schema of type object`）：
+         * 无 `parameters`（字段缺失）/ `{}` 无 `type` / 缺 `type` 但有 `properties` / `type:'array'`。
+         *
+         * ⚠️ 这个错误**藏在流内、HTTP 是 200** —— 只看状态码会误判成「成功但没内容」。
+         * ⚠️ 报错里的 `tools.22` **不代表第 22 个工具**，只是问题工具恰好排第 22 位。
+         *
+         * ⇒ **复用** `buddy-adapter` 的 `sanitizeToolSchema`（已导出，覆盖上表全部 +
+         * 递归 12 处子 schema + `pattern` 的 `\0` 转义），不在这里写第二份。
+         */
+        const rawParams = typeof fn.parameters === 'object' && fn.parameters !== null && !Array.isArray(fn.parameters)
+            ? fn.parameters
+            : { type: 'object', properties: {} };
+        fn.parameters = JSON.stringify(forceObjectSchema(sanitizeToolSchema(rawParams)));
         out.push(t);
     }
     if (out.length > 0) {
@@ -1538,7 +1754,7 @@ export const OPENAI_DONE = 'data: [DONE]\n\n';
 export function traeUsageFromTokenUsage(raw) {
     const num = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : undefined;
     const promptTokens = num(raw.prompt_tokens);
-    const cacheRead = num(raw.cache_read_input_tokens);
+    const cacheRead = readCacheTokenCount(raw.cache_read_input_tokens);
     const cacheWrite = num(raw.cache_creation_input_tokens);
     const completionTokens = num(raw.completion_tokens);
     const reasoningTokens = num(raw.reasoning_tokens);
@@ -1548,7 +1764,7 @@ export function traeUsageFromTokenUsage(raw) {
     return {
         inputTokens,
         outputTokens: completionTokens ?? 0,
-        ...cacheRead !== undefined && cacheRead > 0 ? { cacheReadTokens: cacheRead } : {},
+        ...cacheRead !== undefined ? { cacheReadTokens: cacheRead } : {},
         ...cacheWrite !== undefined && cacheWrite > 0 ? { cacheWriteTokens: cacheWrite } : {},
         ...reasoningTokens !== undefined && reasoningTokens > 0 ? { reasoningTokens } : {},
     };

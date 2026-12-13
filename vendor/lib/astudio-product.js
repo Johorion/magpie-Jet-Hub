@@ -1,20 +1,23 @@
 /**
  * AStudio（讯飞 AstronStudio 桌面端）provider 的产品配置 —— **唯一真相源**。
  *
- * ## 协议速览（全部为 2026-10-15 真机实测，详见 `docs/agent-notes/providers-astudio.md`）
+ * ## 协议速览（2026-10-15 首测；推理基址 2026-11-07 迁移后复测，详见 `docs/agent-notes/providers-astudio.md`）
  *
  * | 用途 | 方法 | 地址 | 认证 |
  * |---|---|---|---|
- * | 对话 | POST | `https://astronstudio-api-volces-prod.xf-yun.com/model-gateway/v1/chat/completions` | `Authorization: Bearer <modelBearerToken>` |
+ * | 对话 | POST | `https://astronstudio-api-volces-prod.xf-yun.com/model-gateway/v1/responses` | `Authorization: Bearer <modelBearerToken>` |
  * | 模型目录 | GET | `https://astronstudio-api-volces-prod.xf-yun.com/api/v1/model-manager/models` | 同上 |
  * | 活体凭据（权威源） | GET | `https://agent.xfyun.cn/xingchen-studio/bot/models/configs` | `Cookie` 四字段串 |
  *
  * 三条与其余 provider 不同的**结构性事实**（都不是从代码推出来的，必须实测才知道）：
  *
- * 1. **两个基址不共用前缀**：推理在 `/model-gateway/v1`，目录在 `/api/v1/model-manager`。
- *    ⚠️ `/model-gateway/v1/models` 实测恒 **404 `page not found`**（带不带
- *    `X-Account-Id`、带不带 `X-Session-Id` 三种组合都试过）—— 按「OpenAI 兼容
- *    网关必有 `/v1/models`」的直觉去拼会一路 404。
+ * 1. **推理是 Responses 协议，不是 Chat Completions**：同一基址下
+ *    `/chat/completions` 恒 **404** `API endpoint not found`（2026-11-07 只验了
+ *    这一条就误判「整个前缀下线」，2026-11-16 实测 `/responses` 全通 —— 详见
+ *    {@link ASTUDIO_MAAS_BASE_URL} 的对照表）。目录在同一个域的
+ *    `/api/v1/model-manager` 前缀下。
+ *    ⚠️ 目录基址**没有** `/v1/models`（新推理基址的 `/v1/models` 是 405 `method not allowed`）——
+ *    按「OpenAI 兼容网关必有 `/v1/models`」的直觉去拼会一路 404/405。
  * 2. **推理端点的 `model` 只认裸 slug**：本地回环网关（`127.0.0.1:4605/v1/models`）
  *    把每个模型下发**两份**（`builtin/<base64url(裸 slug)>` 为 `visibility:list`、
  *    裸 slug 为 `hide` 别名），那是 acode 内核的**内部路由标识**；而上游推理端点
@@ -27,7 +30,7 @@
  *
  * ## 客户端形态（决定了本 provider 的「登录」与众不同）
  *
- * AStudio 是 Electron 桌面端（AUMID `cn.xfyun.acode`，产品版本 3.5.2），登录方式是
+ * AStudio 是 Electron 桌面端（AUMID `cn.xfyun.acode`，产品版本 3.6.4），登录方式是
  * **微信扫码**，会话以**明文**落在 `<安装数据目录>\userdata\astron-session.json`。
  * 授权页与回调都在**客户端自己**手里（我们无从走完），所以 `astudio-oauth.ts` 做的是
  * **导入本机既有会话**，而不是再造一套 PKCE —— 造了也没有能走完它的授权端点。
@@ -35,9 +38,39 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 // ── 端点路径 ────────────────────────────────────────────────────────────
-export const ASTUDIO_CHAT_PATH = '/chat/completions';
+/**
+ * 推理端点路径（接在 {@link ASTUDIO_MAAS_BASE_URL} 之后）。
+ *
+ * ⚠️⚠️ 本家用的是 **OpenAI Responses 协议**（`/responses`），**不是**
+ * Chat Completions。同一基址下的 `/chat/completions` 恒 404，见基址注释。
+ */
+export const ASTUDIO_CHAT_PATH = '/responses';
 export const ASTUDIO_CATALOG_PATH = '/api/v1/model-manager/models';
 export const ASTUDIO_API_KEY_CONFIG_PATH = '/bot/models/configs';
+/**
+ * 推理网关基址（**OpenAI Responses**，与会话 JWT 配套）。
+ *
+ * ## ⚠️⚠️ 2026-11-16 真机实测订正：上一版「整段下线」的结论是过宽的推断
+ *
+ * 旧注释（2026-11-07）写「`…/model-gateway/v1` 下任何路径（含
+ * `/chat/completions`）都回 404 ⇒ 整段下线」，据此把基址改成了 MaaS
+ * `maas-api.cn-huabei-1.xf-yun.com/v1`。**那条推断只验了一个路径**，实测结论是：
+ *
+ * | 路径（同一基址） | 凭据 | 结果 |
+ * |---|---|---|
+ * | `POST /model-gateway/v1/responses` | 会话 JWT | **200**（7 个目录模型全通，含 tools） |
+ * | `POST /model-gateway/v1/chat/completions` | 会话 JWT | **404** `API endpoint not found` |
+ * | `POST maas-api…/v1/chat/completions` | 会话 JWT | **401** `HMAC signature cannot be verified: apikey not found` |
+ * | `POST maas-api…/v1/chat/completions` | `api_key`（configs 拉到的） | **403** `11200 no valid authorization: … lacks an active order` |
+ *
+ * ⇒ 真实形态是「**前缀活着，只是只提供 `/responses`**」，而 MaaS 那条腿只认
+ * `api_key`、且本机账号在那套账本里**没有生效订单**（403 `11200`）。
+ * 客户端 3.6.4 的 `maasBaseUrl` 仍指本值，调的也是 `/responses`。
+ *
+ * ⚠️ 两个账本不要混：积分/签到走 `agent.xfyun.cn/xingchen-studio`（Cookie），
+ * 推理走本基址（**会话 JWT**）。「面板有积分」**不等于**「MaaS 有订单权限」。
+ */
+export const ASTUDIO_MAAS_BASE_URL = 'https://astronstudio-api-volces-prod.xf-yun.com/model-gateway/v1';
 /** 凭据文件路径的环境变量覆盖（单测/非默认安装位置用）。 */
 export const ASTUDIO_SESSION_FILE_ENV = 'DSH_ASTUDIO_SESSION_FILE';
 /**
@@ -158,7 +191,7 @@ export const ASTUDIO = {
     id: 'astudio',
     // ⚠️ 与客户端 `PROVIDERS` 里的 label 逐字一致（rail 宽度算式依赖它）。
     displayName: 'AStudio',
-    maasBaseUrl: 'https://astronstudio-api-volces-prod.xf-yun.com/model-gateway/v1',
+    maasBaseUrl: ASTUDIO_MAAS_BASE_URL,
     chatPath: ASTUDIO_CHAT_PATH,
     catalogBaseUrl: 'https://astronstudio-api-volces-prod.xf-yun.com',
     catalogPath: ASTUDIO_CATALOG_PATH,
@@ -166,7 +199,40 @@ export const ASTUDIO = {
     apiKeyConfigPath: ASTUDIO_API_KEY_CONFIG_PATH,
     defaultCredentialRef: 'ASTUDIO_ACCESS_TOKEN',
     clientType: '21',
-    studioVersion: '3.5.2',
+    /**
+     * ⚠️⚠️ **2026-11-28 由 `3.6.4` 抬到 `3.7.1`**（GitHub #190）。
+     *
+     * ## 证据（官方安装器自己的遥测，不是猜的）
+     *
+     * 报障者本机残留：
+     * `C:\AStudio\telemetry-install\v1\production\install\0\terminal.json`
+     * 事件 `APP_INSTALL_SUCCESS`：
+     *
+     * | 字段 | 值 |
+     * |---|---|
+     * | `target_version` | **3.7.1** |
+     * | `app_version` | **3.7.1** |
+     * | `actual_version` | **3.7.1.255** |
+     * | `acode_runtime_version` | `1.0.7-rc.21` |
+     * | `source` / `install_type` | `manual_installer` / `fresh` |
+     * | `occurredAt` | `2026-11-26T06:29:04Z` |
+     *
+     * ⇒ **官方客户端当前版本是 `3.7.1`**（完整 `3.7.1.255`），而本仓还是 `3.6.4`
+     * —— 落后一个次版本。上方那张表已经证明**这个串会决定服务端下发什么**
+     * （`3.5.2` ⇒ 7 条、`3.6.4` ⇒ 8 条），所以它不是「随手改的美化值」。
+     *
+     * ## 为什么怀疑它就是 `API_KEY_DISABLED` 的成因
+     *
+     * 上游对旧凭据的回应是
+     * `{"code":"API_KEY_DISABLED","message":"Please upgrade to the latest version of AStudio."}`
+     * —— **字面要求「升级到最新版」**。本仓此前把这个码兜成 `auth` 并劝用户「重新登录」，
+     * 而报障者实测重登**反而更糟**（旧凭据成功 10 次、重登后 135 次 0 成功）。
+     *
+     * ⚠️ **但这不是已证实的因果**：我本地没有该校验凭据，无法端到端复现
+     * 「3.6.4 ⇒ API_KEY_DISABLED / 3.7.1 ⇒ 200」。这一格**只按证据前进了一格**
+     * （把版本串对齐官方），真验要等报障者用新版本重试。
+     */
+    studioVersion: '3.7.1',
     requestTimeoutMs: 30_000,
     chatHeaderTimeoutMs: 60_000,
     // ⚠️ **必须 ≥300s**：长上下文模型的两次 SSE 字节之间实测可静默 >45s，

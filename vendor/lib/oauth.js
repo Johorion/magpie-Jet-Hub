@@ -26,13 +26,41 @@ export async function generateDpopKeyPair() {
         publicKeyJwk: (await exportJWK(publicKey)),
     };
 }
+/**
+ * DPoP `iat` 相对本机时钟的**回退量（秒）**。
+ *
+ * ## 为什么必须回退（真实缺陷，GitHub #202）
+ *
+ * 报障者报：登录页报「登录失败」，插件收到
+ * `STS5.1804 invalid DPoP proof: 'DPoP proof issued in the future'`。
+ *
+ * 根因：`iat` 原先直接取 `Math.floor(Date.now()/1000)`。**只要用户本机时钟比
+ * 华为 STS 服务器快一点点**，这个 `iat` 就落在服务器的「未来」⇒ STS 判 proof 非法
+ * ⇒ **整个登录流程失败**，且文案只有「请返回客户端查看」，用户无从下手。
+ *
+ * 实测（2026-11-30 本机）：本机比权威 `Date` 头**快约 75 秒**（Baidu 权威时钟）；
+ * 用户机同样存在偏快 ⇒ 这不是个例。
+ *
+ * ## 为什么回退 60 秒是安全且够用的
+ *
+ * - RFC 9449（DPoP）只要求 `iat`「**足够接近**当前时间」，**不要求精确**；
+ *   `iat` 是「证明新鲜度」的，不是防重放的时间戳（重放由 `jti` + 服务器侧窗口管）。
+ * - 回退量必须**大于常见时钟偏差**、又**小于服务器接受的窗口**。业界常见窗口是
+ *   ±60s ~ ±300s；回退 **60s** 在「抵消偏快」与「不触发『太旧』拒绝」之间取中。
+ * - ⚠️ 回退**只往过去调**：若本机时钟偏**慢**，回退会让 `iat` 更旧，仍落在窗口内
+ *   （偏慢几十秒本就在容忍范围内），不会引入新问题；真正的时间戳正确性由
+ *   `jti`（每请求随机）保证的唯一性兜住。
+ */
+const DPOP_IAT_SKEW_BACKOFF_SECONDS = 60;
 /** 用持久化的 DPoP 私钥签发 dpop+jwt JWS（htm=HTTP 方法，htu=完整 URL）。 */
 export async function signDpopJws(keyPair, htm, htu) {
     const key = await importJWK(keyPair.privateKeyJwk, 'ES256', { extractable: false });
     const payload = {
         htm,
         htu,
-        iat: Math.floor(Date.now() / 1000),
+        // ⚠️ **必须回退**（见 DPOP_IAT_SKEW_BACKOFF_SECONDS 的说明）：本机时钟偏快会让
+        // `iat` 落在服务器「未来」，STS 直接以 `STS5.1804 DPoP proof issued in the future` 拒绝。
+        iat: Math.floor(Date.now() / 1000) - DPOP_IAT_SKEW_BACKOFF_SECONDS,
         jti: randomBytes(32).toString('hex'),
     };
     return new SignJWT(payload)
@@ -144,7 +172,28 @@ export async function requestToken(body, keyPair, fetcher = fetch) {
         // 两相对比，这里选择后者。
         const errorCode = String(data?.error_code ?? '');
         if (data?.error === 'invalid_grant'
-            || errorCode.includes('ExpiredRefreshToken')) {
+            || errorCode.includes('ExpiredRefreshToken')
+            // ⚠️⚠️ `STS5.1806` 必须是**终态**（issue IKQY27 同批排查，2026-10-27）。
+            //
+            // 它是「一次性 token 已被消费」的专属错误码：
+            // `{"error_code":"STS5.1806","error_msg":"invalid refresh token: 'the
+            // refresh token has been used'"}`。华为 STS 的 refresh_token 一次性轮换，
+            // 一旦被兑换过就永久失效 —— 重试一万次也还是同一个报文。
+            //
+            // ## 为什么原先漏判会造成「静默 15 小时」
+            //
+            // 原先它落到下面那句 `throw new Error(message)`（非终态），于是：
+            // ① `refreshAll` 走非终态分支，`refreshable` **不会被写成 false**；
+            // ② 唯一的另一条终态判据是「本地 refresh_token 已过期」，而该账号的
+            //    `exp` 还剩 29 天 ⇒ 这条腿也不成立；
+            // ③ ⇒ 池内 `refreshable` 永远停在 `true`，面板照常显示「自动续期」，
+            //    而每 30 分钟的续期全部无声失败。
+            //
+            // 实测（2026-10-27 本机两个账号）：token 实际在兑换成功后被消费、新凭据
+            // 未落盘，`expiresAt` 冻在过期那一刻，直到用户主动查积分才暴露
+            // `HTTP 400 APIG.0602`。归终态后账号会**当场**显示「需重新登录」。
+            || errorCode.includes('STS5.1806')
+            || /refresh\s*token\s+has\s+been\s+used/i.test(message)) {
             throw new RefreshTokenExpiredError(message);
         }
         throw new Error(message);

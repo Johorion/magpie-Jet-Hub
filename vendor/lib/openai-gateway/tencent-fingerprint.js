@@ -144,8 +144,20 @@
  * 屏蔽名单服务端掌握、可能随时更新，任何客户端将来都可能撞上新指纹。
  * 故这里是**表**：新增一条 = 往 {@link CONTENT_FINGERPRINTS} 里加一行 + 一条用例。
  */
-/** 受影响的 provider：腾讯系两个后端（`buddy` = CodeBuddy 中国版，`workbuddy` = WorkBuddy 国际版）。 */
-const TENCENT_PROVIDERS = ['buddy', 'workbuddy'];
+/**
+ * 受影响的 provider：腾讯系三个后端
+ * （`buddy` = CodeBuddy 中国版，`workbuddy` = WorkBuddy 国际版，`marvis` = Marvis 腾讯版）。
+ *
+ * ⚠️ **`marvis` 是预防性登记，不是因为它现在会拦**：2026-11-15 真机实测（`D:/tmp/marvis_probe2.mjs`）
+ * 连下面表里的 5 条指纹（含 `Main branch` / Claude Code 身份句 / DSH 身份首句 / DSH Web 面句）
+ * 在 marvis 上**全部 200**，5390～88828 字符的体积档也全部 200。
+ * 登记它的理由是：`yybadaccess.3g.qq.com` 属腾讯域，与 `buddy` / `workbuddy` 同一套内容风控体系，
+ * 服务端随时可能下发新指纹；统一走一份表，比将来被拦了再补更省事。
+ * **代价**：脱敏会改写 DSH 自己的身份句（模型读到的自我描述变了）——
+ * 对 `buddy` / `workbuddy` 是「不脱敏就 403」的必要之恶，对 `marvis` 是**纯付出**。
+ * 要回退只需把 `'marvis'` 从下面这行删掉（那一个元素就是唯一开关）。
+ */
+const TENCENT_PROVIDERS = ['buddy', 'workbuddy', 'marvis'];
 /**
  * 已知会被腾讯网关拦下的 system 模板句。
  *
@@ -316,11 +328,20 @@ const CONTENT_FINGERPRINTS = [
         //
         // `find` 刻意不带尾句点：一条同时覆盖带句点与不带句点两种形态。
         find: 'You are an AI agent powered by DeepSeek Harness',
+        // ⚠️⚠️ **漂移容忍**（2026-10-30 实测定案，见下方「2026-10-30」一节）：
+        // 上游的匹配器**大小写不敏感**、且**归一空白**，但**不跨标点** ——
+        // 于是「形态」这一维可以放宽，而语义仍锁在整句上。
+        findRegex: 'You\\s+are\\s+an?\\s+AI\\s+(?:coding\\s+)?agent\\s*,?\\s*powered\\s+by\\s+'
+            + '(?:the\\s+)?DeepSeek\\s+Harness',
         // 见上方「2026-10-21」一节：官方同形 + 官方原生兜底措辞。
         replace: 'You are an AI coding assistant, powered by a large language model',
         note: '本机 2026-10-20 对 copilot.tencent.com 实测：system 绝对行首 400/11128，'
             + '前接任意字符放行；2026-10-21 换成官方同形措辞后**实测放行**（buddy 站 / '
-            + 'deepseek-v4.1-flash），另实测该句在 www.workbuddy.ai 两模型**均不拦**（站点相关）',
+            + 'deepseek-v4.1-flash），另实测该句在 www.workbuddy.ai 两模型**均不拦**（站点相关）'
+            + '；2026-10-30 复测（buddy / deepseek-v4.1-flash / 账号 A6146635）：原文 400'
+            + '，全小写与全大写**同样 400**（⇒ 大小写不敏感），双空格**仍 400**（⇒ 空白归一）'
+            + '，`agent` 后加逗号**200**、`agent,` 无空格**200**（⇒ 匹配不跨标点）'
+            + '，裸两个词 DeepSeek Harness **200**（⇒ 认整句不认 token）',
     },
     {
         // **DSH Web 运行面的开头两句** —— 来自 DSH 的 `@deepseek-ai/dsh-harness-dev-context`
@@ -379,16 +400,126 @@ const CONTENT_FINGERPRINTS = [
             + '221 字符字面量被拦、220 前缀放行、位置无关、assistant 正文同样被拦、'
             + 'www.workbuddy.ai 不拦、旧版 `at <url>` 形态不拦；去掉品牌串后真实整段 200',
     },
+    {
+        // **DSH 的 `@` 文件引用说明句**（`FILE_REFERENCE_PROMPT`；2026-10-28 真实报障）。
+        //
+        // ## 现象
+        //
+        // 真实会话每轮 `400/11128 Illegal API invocation from an unapproved channel`，
+        // 用户侧显示 `INVALID_REQUEST` + 「请求被拦截，请重新发送」。关键观察：
+        // **前五条全部命中并被改写**（身份句、Web 面两句都在出站文本里确认消失），
+        // **仍然被拦** ⇒ 触发物不在已登记的清单里。
+        //
+        // ## 出处（写在这里是因为它极易被漏第二次）
+        //
+        // `packages/context/file-reference/src/index.ts` 的 `FILE_REFERENCE_PROMPT`，
+        // 由 `@deepseek-ai/dsh-file-reference-local` 注入为 `context:file-reference` 段：
+        //
+        // ```ts
+        // text: () => agent.ctx.tools.get('read', agent) === undefined ? '' : FILE_REFERENCE_PROMPT
+        // ```
+        //
+        // 该段在 agent 有 `read` 工具时**恒非空** ⇒ **每轮必带**，与加载了哪些插件、
+        // 哪些 skill **完全无关**（曾误判为「superpowers 把 system 撑大导致」，
+        // 实测删掉 superpowers 整段后**仍被拦**，该假设已被证伪）。
+        //
+        // ## ⚠️⚠️ 本条**不含任何品牌词** —— 这就是它被前五条漏掉的原因
+        //
+        // 没有 `DeepSeek Harness`、没有 `dsh`、没有 `DeepSeek`。前五条的普查方式是
+        // 「找出带品牌名的句子」，而这条是**纯功能描述**，按品牌名筛选**必然漏掉**。
+        // ⇒ **判据不是品牌名，是「`@` 路径引用语法说明」这个 DSH 独有写法。**
+        // 以后新增登记时请回来读这一行：**别只按品牌名普查**。
+        //
+        // ## 本机逐格实测（2026-10-28；`copilot.tencent.com`；`deepseek-v4.1-flash`）
+        //
+        // 固定一个基线放行的账号（先用中性 system 筛掉限流/渠道门控的账号），
+        // 每格发 2–3 次确认确定性（该格结果稳定，非随机）。
+        //
+        // | 探针 | 结果 | 结论 |
+        // |---|---|---|
+        // | 中性句 `You are a helpful assistant.` | ✅ 200 ×6 | 基线 |
+        // | **真实整段 system（18,383 字符）** | ❌ 400/11128 ×6 | 复现 |
+        // | **同一 system，仅把本句改成 `replace`** | ✅ **200 ×3** | **修法有效** |
+        // | 完全不发 system | ✅ 200 ×3 | 对照（证明变量在 system 内） |
+        // | 真实 system 逐行二分 | 第 160 行为临界 | 定位 |
+        // | 该行**前 110 字符** | ✅ 200 | — |
+        // | 该行**前 111 字符** | ❌ 400 | ⇒ 字面量 = 111 字符 |
+        // | 只发**前半句**（`Tokens prefixed with @…`，48 字符） | ✅ 200 | ⇒ 半句空跑 |
+        // | 只发**后半句**（`Relative paths…`，44 字符） | ✅ 200 | ⇒ 半句空跑 |
+        // | 裸串作整个 system（绝对行首） | ❌ 400 | — |
+        // | 前接 1 空格 / 前接换行 / 前接中文 | ❌ 400 | ⇒ **位置无关** |
+        // | 嵌在句中（`Note: … here.`） | ❌ 400 | ⇒ **位置无关** |
+        // | 整行跳到第 50 字符之后 | ✅ 200 | ⇒ 锚点从行首起算 |
+        // | 全小写 / 全大写 | ❌ 400 | ⇒ **大小写不敏感** |
+        //
+        // ## `find` 为什么是 111 字符、不能更短
+        //
+        // 前缀二分给出 **110 放行 / 111 拦**；而按句切开后**两半各自都放行**
+        // ⇒ 触发串**跨了句边界**，是前两句的**并集**。切开任一半都会**空跑**
+        // （症状：登记了却仍每轮 400）。与第 5 条同型，同一条纪律：
+        // **非单调现象只能逐格实测，不能凭直觉切。**
+        //
+        // ## ⚠️ 位置语义与第 4 条**相反**
+        //
+        // 第 4 条（身份首句）是**行首锚定**（前接任意字符即放行）；
+        // 本条是**位置无关**（句中、前接任意前言照样拦）。
+        // ⇒ 改写范围**不做**行首锚定正则 —— 宁可略宽：漏改 = 整轮 400，
+        // 多改 = 语义等价的措辞变化。**别拿一条的锚点结论推给另一条。**
+        //
+        // ## 本条的**脆弱性**（如实登记）
+        //
+        // 上游认**逐字符**长字面量 ⇒ DSH 哪天改动这两句里的任一字符，本规则会
+        // **静默停止匹配**（症状 = 该渠道整轮 400 复发，与「完全没登记」同形）。
+        // 守卫见 `tests/unit/openai-gateway-tencent-fingerprint.spec.ts` 的同名组
+        // （含「真实整段 407 字符只改一处、后半段约束逐字不动」那条语义守卫）。
+        find: 'Tokens prefixed with @ are paths the user explicitly referenced. '
+            + 'Relative paths resolve from the workspace root',
+        // 只调整语序：`相对路径从工作区根解析` → `路径相对工作区根解析`。语义不变，
+        // 且**整句其余 402 字符逐字不动** —— 后半段（目录 list / 用 read /
+        // 不得声称已读过 / 引号语法）是防模型编造文件内容的核心约束，一个字都不许删。
+        replace: 'Tokens prefixed with @ are paths the user explicitly referenced. '
+            + 'Paths resolve relative to the workspace root',
+        note: '真实报障 2026-10-28；本机逐格实测：真实整段 18,383 字符 400×6，'
+            + '仅改本句语序后 200×3；111 字符字面量（110 放行）、位置无关、大小写不敏感、'
+            + '切句两半各自放行；⚠️ 本条不含品牌词，按「找含 DeepSeek Harness 的句子」普查必漏',
+    },
+    {
+        // 客户端 SDK 把计费头写进 system 正文开头：
+        //   `x-anthropic-billing-header: cc_version=2.1.316.060; cc_entrypoint=sdk-ts;...`
+        // 2026-11-03 实发：该**字样**（连裸词）会被 buddy 的内容级 11128 拦截；
+        // 同一整段里只把这一处换成 `x-client-billing-header` 后 200。
+        // 位置无关、大小写不敏感；同段其余 232 字符逐字不动。
+        find: 'x-anthropic-billing-header',
+        replace: 'x-client-billing-header',
+        note: '2026-11-03 实测（copilot.tencent.com / deepseek-v4.1-flash）：原文 400/11128，'
+            + '换名后 200；裸词也 400，x-anthropic-foo / anthropic-billing-header 均 200',
+    },
 ];
 /** 正则元字符转义：把字面量安全地变成**精确**匹配，而不是模式。 */
 function escapeRegExp(literal) {
     return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
+/**
+ * 从 `findRegex` 源码里取「预检锚」。
+ *
+ * ⚠️ 取法是**人工指定的常量**（每条规则自带 `precheckAnchor`），不从正则反推 ——
+ * 从正则反推「哪段必然出现」是**不可判定**的，猜错会让预检把真命中挡掉
+ * （症状：规则静默不生效，与「没登记」同形）。
+ */
+const PRECHECK_ANCHORS = {
+    // 第 4 条：锚取 `deepseek harness` 而**不是** `ai agent` ——
+    // 后者不含漂移形态 `ai **coding** agent`（实测：锚写成 `ai agent` 时
+    // 「coding agent」那一格**静默不匹配**，正是本轮要治的那类失效）。
+    // ⚠️ 锚只需「必然出现且够独特」：`deepseek harness` 在本句里恒在，
+    //    且不会命中无关文本（比 `powered by` 这种通用短语好得多）。
+    'You are an AI agent powered by DeepSeek Harness': 'deepseek harness',
+};
 const COMPILED = CONTENT_FINGERPRINTS.map((rule) => ({
     replace: rule.replace,
-    findLower: rule.find.toLowerCase(),
+    findLower: PRECHECK_ANCHORS[rule.find] ?? rule.find.toLowerCase(),
     // `g` = 全部出现都改写；`i` = 大小写不敏感（实测全小写 / 全大写同样被拦）。
-    pattern: new RegExp(escapeRegExp(rule.find), 'gi'),
+    // ⚠️ 有 `findRegex` 时用它（只放宽形态，仍锚整句）。
+    pattern: new RegExp(rule.findRegex ?? escapeRegExp(rule.find), 'gi'),
 }));
 /** 该 provider 是否走腾讯系后端（有这套内容级风控）。 */
 export function isTencentContentFingerprintProvider(provider) {
