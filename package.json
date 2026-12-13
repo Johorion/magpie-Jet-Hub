@@ -1,6 +1,6 @@
 {
   "name": "@johorion/magpie-jet-hub",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "type": "module",
   "description": "把 deepseek-harness-codearts 的路由中枢原样跑在 magpie 里：内嵌 cordis 容器、32 家 provider、账号池与静默续期、积分选号、本地 OpenAI 兼容网关，凭据直接共用 DSH 的 .credentials.yaml，不依赖 DSH 进程。本次已接入 QuWork、Today 两家新渠道。",
   "main": "./index.mjs",
