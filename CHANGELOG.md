@@ -247,7 +247,7 @@
   `vendor/lib` 仍是 1138 个文件；10 个补丁文件全部重打到位（其中 `jet-hub-rpc.js` 与
   `types.d.ts` 上游有真改动，补丁按语义移植；其余 8 个上游源码未动、补丁版原样保留），
   与上游 3812738f 原版构建逐字节比对：**恰差 10 个补丁文件**，locale/package.json/LICENSE
-  三者上游无变化。取源改走 Gitee 镜像归档包（`iJetLi/deepseek-harness-codearts`，与 GitHub
+  三者上游无变化。取源改走 Gitee 镜像归档包（`johorion/deepseek-harness-codearts`，与 GitHub
   同历史同 commit）—— git clone 常断，见 `docs/vendor.md` 的取法。
 
 - `feat(console)`: **账号面板新增「严格按手动顺序选号」开关**（接上行的 vendor 开关）。
@@ -555,8 +555,8 @@
   补丁文件 10 → **11 个**（6 类改动数不变），逐字节一致 1128 → **1127**。
 - `docs(vendor)`: **`docs/vendor.md` 的两处上游信息写错**（同一轮 gitee 重审发现）。
   ① **上游仓库地址写成了 GitHub 镜像** —— `498a76e` 只在
-  [`gitee.com/iJetLi/deepseek-harness-codearts`](https://gitee.com/iJetLi/deepseek-harness-codearts)，
-  `gh api repos/iJetLi/dsh-providers-hub/commits/498a76e` 返回 **422 No commit found**
+  [`gitee.com/johorion/deepseek-harness-codearts`](https://gitee.com/johorion/deepseek-harness-codearts)，
+  `gh api repos/johorion/dsh-providers-hub/commits/498a76e` 返回 **422 No commit found**
   （`5042cec` 才是 200）；而同一份文档别处又写「上游同步到 `5042cec` 后」，两个 sha 打架。
   照文档 `git checkout 498a76e` **必然失败**。改为主仓 gitee + 注明 GitHub 是落后镜像，
   两处 `git clone` 命令跟着改。
@@ -949,7 +949,7 @@
   我们是已有 28 条自建用例、走 GitHub 目录安装的成熟插件，跑它必然报
   「这是模板原样，不是你的插件」并封顶 60 分，那是**口径不适用**，不是缺陷。
   真正通用的是同目录的 `check.mjs`（11 类合规规则），我们按它收口。
-  以上对参考仓库行为的描述来自 <https://github.com/MYCF711/magpie-plugin-scaffold>
+  以上对参考仓库行为的描述来自 <https://github.com/johorion/magpie-plugin-scaffold>
   （v0.3.7）的 `scripts/score.mjs` / `scripts/check.mjs` 源码，属他项目实现细节、会随其改版而变，
   照抄口径前请以该仓库当前版本为准。
 - `privacy-scan.mjs` 那类脱敏扫描：实测对我们仓库跑出 **23 处命中，没有一处真凭据** ——

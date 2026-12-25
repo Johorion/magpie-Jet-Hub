@@ -6,10 +6,10 @@
 
 | 项 | 值 |
 |---|---|
-| 上游源码仓库 | [`iJetLi/deepseek-harness-codearts`](https://gitee.com/iJetLi/deepseek-harness-codearts)（**主仓**；GitHub 上的 [`iJetLi/dsh-providers-hub`](https://github.com/iJetLi/dsh-providers-hub) 是镜像，已同步到 `6e40c8e`） |
+| 上游源码仓库 | [`johorion/deepseek-harness-codearts`](https://gitee.com/johorion/deepseek-harness-codearts)（**主仓**；GitHub 上的 [`johorion/dsh-providers-hub`](https://github.com/johorion/dsh-providers-hub) 是镜像，已同步到 `6e40c8e`） |
 | 代码对应 commit | `6e40c8e940fd6f622e61a7504cf042262e656e63` |
 | 版本号 | `0.3.0-rc.1`（上游 `package.json` 与本次构建同一次提交） |
-| 许可 | MIT，`Copyright (c) 2026 Jet` —— 全文见 [`vendor/LICENSE`](../vendor/LICENSE) |
+| 许可 | MIT，`Copyright (c) 2026 johorion` —— 全文见 [`vendor/LICENSE`](../vendor/LICENSE) |
 
 **为什么不用 npm 包**：npm 包 `dsh-providers-hub` 最新的是 `2.52.261212`，它 `package.json` 里带的 `gitHead` 是 `ec190913ed88dfa2b7bfdcccda1f84fbbea62b6b` —— 比仓库 `master` 的 `6e40c8e` **落后 1 个提交**（缺 `prompt_cache_key` 那条修复），而且它的版本号体系（`2.x`）与仓库的 `0.3.0-rc.1` 不是一套，光看版本号无法确认对应哪个提交。本仓库要的是「能复核到某个 commit 的构建产物」，所以从源码 clone 下来 `npm install`（自动跑 `tsc -p tsconfig.json && node scripts/copy-assets.mjs && node plugin-src/client/build.mjs && node scripts/sync-bootstrap-lib.mjs`）构建出 `lib/`，再连同 `locale/` 拷进来；`package.json` 与 `LICENSE` 也取同一次提交的。
 
@@ -18,7 +18,7 @@
 取法（2026-11-10 实测：git clone 常断，走 Gitee 归档包 + npmmirror 装依赖更稳）：
 
 ```bash
-git clone https://gitee.com/iJetLi/deepseek-harness-codearts /tmp/up
+git clone https://gitee.com/johorion/deepseek-harness-codearts /tmp/up
 cd /tmp/up && git checkout 6e40c8e && rm -rf lib && npm install
 cp -r lib locale package.json LICENSE /path/to/magpie-Jet-Hub/vendor/
 ```
@@ -35,9 +35,9 @@ cp -r lib locale package.json LICENSE /path/to/magpie-Jet-Hub/vendor/
 | `dsh-providers-hub` | 改名后的仓库名兼包名 |
 | `dsh-codearts-auth` | 最早的名字（`0.2.0-rc.11` 起改名） |
 
-三者的 `lib/` 只差同一个包名字符串出现的那两处（`id:` 与 `PLUGIN_ID`）。读源码去 GitHub（`iJetLi` 那个仓库最新），装包 / 对版本去 npm 任一名字。
+三者的 `lib/` 只差同一个包名字符串出现的那两处（`id:` 与 `PLUGIN_ID`）。读源码去 GitHub（`johorion` 那个仓库最新），装包 / 对版本去 npm 任一名字。
 
-> `npm view dsh-providers-hub` 里的 `repository` 字段指向 `zhuweiyou/dsh-providers-hub`，那是更早的同源仓库（2026-10-25 停更），`iJetLi` 那个包含它的全部历史并继续往前走。该字段只出现在 `dsh-providers-hub` 这个包在镜像 npmmirror 的 packument 顶层 —— `deepseek-harness-codearts` 就没有这个字段，官方 registry 也没有。
+> `npm view dsh-providers-hub` 里的 `repository` 字段指向 `johorion/dsh-providers-hub`，那是更早的同源仓库（2026-10-25 停更），`johorion` 那个包含它的全部历史并继续往前走。该字段只出现在 `dsh-providers-hub` 这个包在镜像 npmmirror 的 packument 顶层 —— `deepseek-harness-codearts` 就没有这个字段，官方 registry 也没有。
 
 ## 与上游构建产物的差异
 
@@ -88,7 +88,7 @@ cp -r lib locale package.json LICENSE /path/to/magpie-Jet-Hub/vendor/
 一条命令（推荐；出口码即结论）：
 
 ```bash
-git clone https://gitee.com/iJetLi/deepseek-harness-codearts /tmp/up2
+git clone https://gitee.com/johorion/deepseek-harness-codearts /tmp/up2
 cd /tmp/up2 && git checkout 6e40c8e && rm -rf lib && npm install
 cd /path/to/magpie-Jet-Hub && node scripts/verify-vendor.mjs /tmp/up2
 ```
